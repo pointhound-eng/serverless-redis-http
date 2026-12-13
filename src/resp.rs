@@ -68,6 +68,9 @@ pub async fn read(
         .ok_or_else(invalid)?;
     match kind {
         b'+' => Ok(Reply::Data(bytes.to_vec())),
+        b'-' if bytes == b"NOSCRIPT No matching script." => Ok(Reply::Error(
+            "NOSCRIPT No matching script. Please use EVAL.".into(),
+        )),
         b'-' => Ok(Reply::Error(String::from_utf8_lossy(bytes).into_owned())),
         b':' => Ok(Reply::Integer(
             std::str::from_utf8(bytes)

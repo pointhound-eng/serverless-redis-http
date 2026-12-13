@@ -82,7 +82,27 @@ for (const dataType of ["hash", "json"]) {
       aggregations: { total: { $sum: { field: "price" } } },
     });
     assert.deepEqual(stats, { total: { value: 3 } });
-    await assert.rejects(index.query({ filter: { title: { $regex: "." } } }));
+    const highlighted = await index.query({
+      filter: { title: "hello" },
+      scoreFunc: { field: "price", scoreMode: "replace" },
+      highlight: { fields: ["title"], preTag: "<b>", postTag: "</b>" },
+    });
+    assert.equal(highlighted[0].key, keys[1]);
+    assert.equal(highlighted[0].score, 2);
+    assert.equal(highlighted[0].data.title, "<b>hello</b> world");
+    assert.deepEqual(await index.count({ filter: { title: { $regex: "^hello" } } }), { count: 2 });
+    await assert.rejects(index.query({ filter: { title: { $regex: "[" } } }));
+    const groups = await index.aggregate({
+      aggregations: {
+        byCategory: {
+          $terms: { field: "category" },
+          $aggs: { stats: { $stats: { field: "price" } } },
+        },
+      },
+    });
+    assert.deepEqual(groups.byCategory.buckets, [
+      { key: "A, B", docCount: 2, stats: { count: 2, min: 1, max: 2, sum: 3, avg: 1.5 } },
+    ]);
     assert.equal(await index.drop(), 1);
     assert.equal(await index.drop(), 0);
     assert.equal(await index.describe(), null);
@@ -90,3 +110,41 @@ for (const dataType of ["hash", "json"]) {
     assert.equal(await redis.exists(...keys), 2);
   });
 }
+
+test("hybrid search uses external embeddings and reciprocal rank fusion", {
+  skip: !process.env.SRH_EMBEDDING_URL,
+}, async (t) => {
+  const name = "idx" + randomUUID().replaceAll("-", "");
+  const prefix = name + ":";
+  const index = await redis.search.createIndex({
+    name, prefix, dataType: "json", schema: { content: "HYBRID" },
+  });
+  const keys = [prefix + 1, prefix + 2];
+  t.after(async () => {
+    await index.drop();
+    await redis.del(...keys);
+  });
+  const query = "fruit trees in a garden";
+  await redis.json.set(keys[0], "$", { content: query });
+  await redis.json.set(keys[1], "$", { content: "a long distance train" });
+  await index.waitIndexing();
+  const ann = { $ann: { field: "content", query } };
+  const hits = await index.query({ filter: ann });
+  assert.equal(hits[0].key, keys[0]);
+  assert.ok(hits[0].score > hits[1].score);
+  const fused = await index.query({
+    filter: { $rrf: { retrievers: [ann, { content: "garden" }] } },
+  });
+  assert.equal(fused[0].key, keys[0]);
+});
+
+test("the backend applies the selected index language", async (t) => {
+  const name = "idx" + randomUUID().replaceAll("-", "");
+  const index = await redis.search.createIndex({
+    name, dataType: "hash", prefix: name + ":", language: "turkish", schema: { title: "TEXT" },
+  });
+  t.after(() => index.drop());
+  assert.equal((await index.describe()).language, "turkish");
+  const [, names] = await redis.scan(0, { type: "search", match: name + "*" });
+  assert.deepEqual(names, [name]);
+});

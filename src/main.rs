@@ -1,6 +1,7 @@
 mod arrays;
 mod backend;
 mod extensions;
+mod functions;
 mod index;
 mod json;
 mod resp;
@@ -35,6 +36,7 @@ struct App {
     json: bool,
     streams: Arc<Semaphore>,
     requests: Semaphore,
+    queue: Semaphore,
     deadline: Duration,
 }
 
@@ -61,11 +63,37 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     if auth.next().is_some() || !bool::from(app.token.ct_eq(&Sha256::digest(value))) {
         return error(Code::UNAUTHORIZED, "unauthorized");
     }
-    let Ok(_permit) = app.requests.try_acquire() else {
+    let Ok(waiting) = app.queue.try_acquire() else {
         return error(Code::TOO_MANY_REQUESTS, "busy");
     };
-    match timeout(app.deadline, next.run(request)).await {
-        Ok(reply) => reply,
+    match timeout(app.deadline, async {
+        let _permit = app.requests.acquire().await.unwrap();
+        drop(waiting);
+        next.run(request).await
+    })
+    .await
+    {
+        Ok(mut reply) => {
+            // An acknowledged command has reached the only read target. Tokens
+            // identify completions and never authorize a replica read.
+            if reply.status().is_success() && !reply.headers().contains_key("upstash-sync-token") {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+                let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let token = format!(
+                    "{:x}-{:x}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos(),
+                    n
+                );
+                reply
+                    .headers_mut()
+                    .insert("upstash-sync-token", token.parse().unwrap());
+            }
+            reply
+        }
         Err(_) => error(Code::GATEWAY_TIMEOUT, "deadline exceeded"),
     }
 }
@@ -81,7 +109,7 @@ fn allowed(command: &[String], admin: bool) -> bool {
         return false;
     }
     let mut key = name.to_ascii_lowercase();
-    if matches!(key.as_str(), "script" | "function" | "client") {
+    if matches!(key.as_str(), "script" | "function" | "client" | "memory") {
         let Some(sub) = command.get(1) else {
             return false;
         };
@@ -111,12 +139,21 @@ fn parse(body: Bytes, batch: bool, admin: bool) -> Result<Vec<Vec<String>>, Code
         serde_json::from_slice(&body).map(|v| vec![v])
     }
     .map_err(|_| Code::BAD_REQUEST)?;
-    if rows.is_empty() || rows.len() > 1000 {
+    if rows.is_empty() || rows.len() > 4096 {
         return Err(Code::BAD_REQUEST);
     }
     rows.into_iter()
         .map(|row| {
-            if row.is_empty() || row.len() > 16384 {
+            let limit = match row.first().and_then(Value::as_str) {
+                Some(s)
+                    if s.eq_ignore_ascii_case("VECTOR.ADD")
+                        || s.eq_ignore_ascii_case("VECTOR.QUERY") =>
+                {
+                    32776
+                }
+                _ => 16384,
+            };
+            if row.is_empty() || row.len() > limit {
                 return Err(Code::BAD_REQUEST);
             }
             let args = row
@@ -133,6 +170,14 @@ fn parse(body: Bytes, batch: bool, admin: bool) -> Result<Vec<Vec<String>>, Code
             Ok(args)
         })
         .collect()
+}
+
+fn has_stat(fields: &[Reply], name: &[u8], expected: i64) -> bool {
+    fields
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|pair| matches!(pair,[Reply::Data(k),Reply::Integer(v)] if k==name && *v==expected))
 }
 
 async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
@@ -158,22 +203,72 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
             );
         }
     };
+    let stable_functions = app.admin
+        && !commands.iter().any(|cmd| {
+            cmd[0].eq_ignore_ascii_case("FUNCTION")
+                && matches!(
+                    cmd[1].to_ascii_lowercase().as_str(),
+                    "load" | "delete" | "flush"
+                )
+        });
     let mut translated = Vec::with_capacity(commands.len());
     let mut indices = Vec::new();
     let mut documents = Vec::new();
+    let mut greps = Vec::new();
     let mut adapters = 0;
     for args in commands {
         let name = args[0].to_ascii_uppercase();
-        let wire = if app.json
+        let wire = if name == "FCALL_RO" && stable_functions {
+            functions::prepare(&app.backend, args).await
+        } else if name == "BITOP"
+            && args.get(1).is_some_and(|op| {
+                matches!(
+                    op.to_ascii_uppercase().as_str(),
+                    "DIFF" | "DIFF1" | "ANDOR" | "ONE"
+                )
+            })
+        {
+            let op = args[1].to_ascii_uppercase();
+            if args.len() < if op == "ONE" { 4 } else { 5 } || args.len() > 259 {
+                return error(Code::BAD_REQUEST, "invalid bitmap arguments");
+            }
+            let mut cmd = vec![
+                "EVAL".into(),
+                include_str!("bitop.lua").into(),
+                (args.len() - 2).to_string(),
+            ];
+            cmd.extend(args.into_iter().skip(2));
+            cmd.push(op);
+            Ok(cmd)
+        } else if name == "XAUTOCLAIM"
+            && matches!(args.len(), 8 | 9)
+            && args[6].eq_ignore_ascii_case("COUNT")
+            && args[7] == "0"
+        {
+            Ok(vec![
+                "EVAL_RO".into(),
+                "redis.call('XPENDING',KEYS[1],ARGV[1]); return {ARGV[2],{},{}}".into(),
+                "1".into(),
+                args[1].clone(),
+                args[2].clone(),
+                args[5].clone(),
+            ])
+        } else if app.json
             && name.starts_with("JSON.")
             && let Some(cmd) = json::translate(&args)
         {
             documents.push((translated.len(), args));
             Ok(cmd)
-        } else if app.search && name.starts_with("SEARCH.") {
+        } else if app.search && (name.starts_with("SEARCH.") || index::listing(&args)) {
             indices.push((translated.len(), args.clone()));
             index::prepare(&app.backend, args).await
         } else if app.arrays && name.starts_with("AR") {
+            if name == "ARGREP" {
+                match arrays::Grep::parse(&args) {
+                    Ok(grep) => greps.push((translated.len(), grep)),
+                    Err(msg) => return error(Code::BAD_REQUEST, msg),
+                }
+            }
             Ok(arrays::translate(args))
         } else if app.vector && name.starts_with("VECTOR.") {
             extensions::vector(args)
@@ -198,6 +293,10 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
     let Ok(mut replies) = app.backend.execute(&translated, atomic).await else {
         return error(Code::BAD_GATEWAY, "backend unavailable or reply too large");
     };
+    for (i, grep) in greps {
+        let reply = std::mem::replace(&mut replies[i], Reply::Null);
+        replies[i] = grep.convert(reply);
+    }
     for (i, original) in documents {
         let reply = std::mem::replace(&mut replies[i], Reply::Null);
         replies[i] = json::convert(&original, reply);
@@ -205,6 +304,24 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Response {
     for (i, original) in indices {
         let reply = std::mem::replace(&mut replies[i], Reply::Null);
         replies[i] = index::finish(&app.backend, &original, &translated[i], reply).await;
+    }
+    for (cmd, reply) in translated.iter().zip(&mut replies) {
+        if cmd[0].eq_ignore_ascii_case("COPY")
+            && cmd.len() >= 3
+            && cmd[1] == cmd[2]
+            && matches!(reply,Reply::Error(e) if e.contains("source and destination objects are the same"))
+        {
+            *reply = Reply::Integer(0);
+        }
+        if cmd[0].eq_ignore_ascii_case("XINFO")
+            && cmd
+                .get(1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("CONSUMERS"))
+            && let Reply::Array(rows) = reply
+        {
+            // Valkey tracks a NOACK reader even if it has never acknowledged a message.
+            rows.retain(|row| !matches!(row, Reply::Array(fields) if has_stat(fields,b"pending",0) && has_stat(fields,b"inactive",-1)));
+        }
     }
     let mut result = replies.into_iter().map(|r| r.envelope(encoded));
     if batch {
@@ -292,6 +409,9 @@ fn setting(key: &str, default: usize) -> usize {
 
 #[tokio::main]
 async fn main() {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("TLS provider");
     let secret = env::var("SRH_TOKEN").expect("missing SRH_TOKEN");
     assert!(
         secret.len() >= 32 && secret.bytes().all(|c| c.is_ascii_graphic()),
@@ -307,6 +427,7 @@ async fn main() {
         json: flag("SRH_JSON"),
         backend: Backend::new(size),
         requests: Semaphore::new(size * 2),
+        queue: Semaphore::new(1024),
         streams: Arc::new(Semaphore::new(setting("SRH_STREAMS", 8))),
         deadline: Duration::from_millis(setting("SRH_TIMEOUT_MS", 5000) as u64),
     });

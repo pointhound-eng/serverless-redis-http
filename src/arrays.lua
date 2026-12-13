@@ -1,20 +1,38 @@
 -- One bounded value keeps sparse slots, cursor and TTL on the same key.
 -- Validate and compute the whole operation before the only mutating call.
 local key, cmd, n = KEYS[1], string.upper(ARGV[1]), #ARGV
-local MAX_BYTES, MAX_SLOTS, MAX_INDEX = 65536, 512, 9007199254740990
+local MAX_BYTES, MAX_SLOTS = 65536, 512
+local MAX_INDEX, END = "18446744073709551614", "18446744073709551615"
 local prefix = "SRH-ARRAY-1:"
 local function check(condition, message)
     if not condition then error(message or "invalid array argument", 0) end
 end
-local function decimal(i) return string.format("%.0f", i) end
+-- Keep canonical decimal keys. The two limbs remain exact despite Lua's
+-- double precision, including when the cursor reaches the u64 sentinel.
+local BASE = 1000000000000
+local function less(a, b)
+    return #a < #b or (#a == #b and a < b)
+end
 local function index(s)
-    check(type(s) == "string" and #s <= 16 and s:match("^%d+$"))
-    local i = tonumber(s)
-    check(i <= MAX_INDEX, "array index too large")
-    return i
+    check(type(s) == "string" and #s <= 20 and s:match("^%d+$"))
+    s = s:gsub("^0+", "")
+    check(not less(MAX_INDEX, s), "array index too large")
+    return s == "" and "0" or s
+end
+local function split(s)
+    if #s <= 12 then return 0, tonumber(s) end
+    return tonumber(s:sub(1, -13)), tonumber(s:sub(-12))
+end
+local function advance(s, delta)
+    local hi, lo = split(s)
+    lo = lo + delta
+    if lo < 0 then hi, lo = hi - 1, lo + BASE end
+    if lo >= BASE then hi, lo = hi + 1, lo - BASE end
+    if hi == 0 then return string.format("%.0f", lo) end
+    return string.format("%.0f%012.0f", hi, lo)
 end
 local function positive(s)
-    local value = index(s)
+    local value = tonumber(index(s))
     check(value > 0)
     return value
 end
@@ -24,18 +42,21 @@ for _, arg in ipairs(ARGV) do requestBytes = requestBytes + #arg end
 check(requestBytes <= MAX_BYTES, "array input limit")
 check(redis.call("STRLEN", key) <= MAX_BYTES, "array storage limit")
 local raw = redis.call("GET", key)
-local slots, cursor, ring, count, len = {}, 0, 0, 0, 0
+local slots, cursor, ring, count, len = {}, "0", 0, 0, "0"
 if raw then
     if raw:sub(1, #prefix) ~= prefix then
         return redis.error_reply("WRONGTYPE expected an SRH array")
     end
     local data = cjson.decode(raw:sub(#prefix + 1))
-    cursor, ring, slots = index(data.cursor), index(data.ring), data.slots
+    cursor = data.cursor == END and END or index(data.cursor)
+    ring, slots = tonumber(index(data.ring)), data.slots
+    check(ring <= MAX_SLOTS)
     check(type(slots) == "table")
     for k, value in pairs(slots) do
         local i = index(k)
-        check(k == decimal(i) and type(value) == "string")
-        count, len = count + 1, math.max(len, i + 1)
+        check(k == i and type(value) == "string")
+        count = count + 1
+        if not less(i, len) then len = advance(i, 1) end
         check(count <= MAX_SLOTS)
     end
 end
@@ -46,32 +67,50 @@ local function save(result)
     else
         local size = 0
         for _ in pairs(slots) do size = size + 1 end
-        check(size <= MAX_SLOTS and cursor <= MAX_INDEX, "array slot or cursor limit")
+        check(size <= MAX_SLOTS, "array slot limit")
         local value = prefix .. cjson.encode({
-            slots = slots, cursor = decimal(cursor), ring = decimal(ring)
+            slots = slots, cursor = cursor, ring = tostring(ring)
         })
         check(#value <= MAX_BYTES, "array storage limit")
         redis.call("SET", key, value, "KEEPTTL")
     end
     return result
 end
-local function get(i) return slots[decimal(i)] or false end
+local function get(i) return slots[i] or false end
 local function recent(amount, reverse)
     local total, values = math.min(amount, count), {}
-    local width = math.max(len, cursor, ring)
+    local width = less(len, cursor) and cursor or len
+    if less(width, tostring(ring)) then width = tostring(ring) end
+    local pos = cursor
     for i = 1, total do
-        values[reverse and i or total - i + 1] = get((cursor - i) % width)
+        pos = advance(pos == "0" and width or pos, -1)
+        values[reverse and i or total - i + 1] = get(pos)
     end
     return values
 end
 
 if cmd == "ARCOUNT" then check(n == 1); return count end
-if cmd == "ARLEN" then check(n == 1); return decimal(len) end
-if cmd == "ARNEXT" then check(n == 1); return decimal(cursor) end
+if cmd == "ARLEN" then check(n == 1); return len end
+if cmd == "ARNEXT" then check(n == 1); return cursor ~= END and cursor end
 if cmd == "ARINFO" then
     check(n == 1 or (n == 2 and ARGV[2] == "FULL"))
     check(raw, "no such key")
-    return {"len", decimal(len), "count", count, "next-insert-index", decimal(cursor)}
+    -- The adapter stores only occupied slots. Report the logical distribution
+    -- across 4096-slot pages, with no allocated dense or super-directory pages.
+    local pages, slices = {}, 0
+    for k in pairs(slots) do
+        local hi, lo = split(k)
+        local page = hi * (BASE / 4096) + math.floor(lo / 4096)
+        if not pages[page] then pages[page], slices = true, slices + 1 end
+    end
+    local info = {"len", len, "count", count, "next-insert-index", cursor ~= END and cursor,
+                  "slice-size", 4096, "slices", slices, "directory-size", slices, "super-dir-entries", 0}
+    if n == 2 then
+        local stats = {"dense-slices", 0, "sparse-slices", slices, "avg-dense-size", 0,
+                       "avg-dense-fill", 0, "avg-sparse-size", tostring(count / slices)}
+        for _, v in ipairs(stats) do info[#info + 1] = v end
+    end
+    return info
 end
 if cmd == "ARGET" then check(n == 2); return get(index(ARGV[2])) end
 if cmd == "ARMGET" or cmd == "ARGETRANGE" then
@@ -88,8 +127,13 @@ if cmd == "ARMGET" or cmd == "ARGETRANGE" then
     else
         check(n == 3)
         local a, b = index(ARGV[2]), index(ARGV[3])
-        check(math.abs(b - a) < MAX_SLOTS, "array range limit")
-        for i = a, b, a <= b and 1 or -1 do push(i) end
+        local delta = less(a, b) and 1 or -1
+        while true do
+            check(#out < MAX_SLOTS, "array range limit")
+            push(a)
+            if a == b then break end
+            a = advance(a, delta)
+        end
     end
     return out
 end
@@ -101,7 +145,7 @@ if cmd == "ARSEEK" then
 end
 if cmd == "ARLASTITEMS" then
     check(n == 2 or (n == 3 and ARGV[3] == "REV"))
-    return recent(index(ARGV[2]), n == 3)
+    return recent(tonumber(index(ARGV[2])), n == 3)
 end
 if cmd == "ARINSERT" or cmd == "ARRING" then
     local first = cmd == "ARRING" and 3 or 2
@@ -112,33 +156,38 @@ if cmd == "ARINSERT" or cmd == "ARRING" then
         if ring ~= size then
             local old = recent(size, false)
             slots = {}
-            for j, v in ipairs(old) do if v then slots[decimal(j - 1)] = v end end
-            cursor, ring = #old % size, size
+            for j, v in ipairs(old) do if v then slots[tostring(j - 1)] = v end end
+            cursor, ring = tostring(#old % size), size
         end
     else
         ring = 0
     end
     local last
     for j = first, n do
-        last = ring > 0 and cursor % ring or cursor
-        slots[decimal(last)] = ARGV[j]
-        cursor = ring > 0 and (last + 1) % ring or last + 1
+        if ring > 0 then
+            local hi, lo = split(cursor)
+            last = tostring(((hi % ring) * (BASE % ring) + lo % ring) % ring)
+            cursor = tostring((tonumber(last) + 1) % ring)
+        else
+            check(cursor ~= END, "insert index overflow")
+            last, cursor = cursor, advance(cursor, 1)
+        end
+        slots[last] = ARGV[j]
     end
-    return save(decimal(last))
+    return save(last)
 end
 if cmd == "ARSET" or cmd == "ARMSET" then
     check(n >= 3)
     local added = 0
-    local function put(i, value)
-        check(i <= MAX_INDEX)
-        local k = decimal(i)
+    local function put(k, value)
+        check(not less(MAX_INDEX, k), "array index too large")
         if not slots[k] then added = added + 1 end
         slots[k] = value
     end
     if cmd == "ARSET" then
         local start = index(ARGV[2])
         check(n <= MAX_SLOTS + 2)
-        for j = 3, n do put(start + (j - 3), ARGV[j]) end
+        for j = 3, n do put(advance(start, j - 3), ARGV[j]) end
     else
         check(n % 2 == 1)
         for j = 2, n, 2 do put(index(ARGV[j]), ARGV[j + 1]) end
@@ -152,14 +201,14 @@ if cmd == "ARDEL" or cmd == "ARDELRANGE" then
     end
     if cmd == "ARDEL" then
         check(n >= 2 and n <= MAX_SLOTS + 1)
-        for j = 2, n do remove(decimal(index(ARGV[j]))) end
+        for j = 2, n do remove(index(ARGV[j])) end
     else
         check(n >= 3 and n % 2 == 1 and n <= 65)
         for j = 2, n, 2 do
             local a, b = index(ARGV[j]), index(ARGV[j + 1])
-            if a > b then a, b = b, a end
+            if less(b, a) then a, b = b, a end
             for k in pairs(slots) do
-                if tonumber(k) >= a and tonumber(k) <= b then remove(k) end
+                if not less(k, a) and not less(b, k) then remove(k) end
             end
         end
     end
@@ -168,17 +217,17 @@ end
 
 -- Only occupied indexes are traversed, even for very wide sparse ranges.
 local function endpoint(s)
-    if s == "-" then return 0 end
+    if s == "-" then return "0" end
     if s == "+" then return MAX_INDEX end
     return index(s)
 end
 local a, b = endpoint(ARGV[2]), endpoint(ARGV[3])
-local indexes = {}
+local indexes, reverse = {}, less(b, a)
+if reverse then a, b = b, a end
 for k in pairs(slots) do
-    local i = tonumber(k)
-    if i >= math.min(a, b) and i <= math.max(a, b) then indexes[#indexes + 1] = i end
+    if not less(k, a) and not less(b, k) then indexes[#indexes + 1] = k end
 end
-table.sort(indexes, function(i, j) return (a <= b and i < j) or (a > b and i > j) end)
+table.sort(indexes, reverse and function(x, y) return less(y, x) end or less)
 
 if cmd == "AROP" then
     local op = ARGV[4]
@@ -187,9 +236,25 @@ if cmd == "AROP" then
     local fold = ({AND = bit.band, OR = bit.bor, XOR = bit.bxor})[op]
     check(fold or op == "SUM" or op == "MIN" or op == "MAX" or op == "MATCH")
     local result = op == "MATCH" and 0 or nil
-    local function integer(x)
-        check(math.abs(x) <= MAX_INDEX, "array bitwise operand outside safe range")
-        return x < 0 and math.ceil(x) or math.floor(x)
+    -- Keep both halves of a signed 64-bit operand through the entire fold.
+    -- Converting to a double between operands would erase the low mask bits.
+    local WORD, high, low = 4294967296
+    local function words(value, x)
+        x = x < 0 and math.ceil(x) or math.floor(x)
+        if math.abs(x) <= 9007199254740991 then
+            return math.floor(x / WORD), x % WORD
+        end
+        local digits = value:match("^[+-]?(%d+)$") or value:match("^[+-]?(%d+)%.%d*$")
+        digits = (digits or string.format("%.0f", math.abs(x))):gsub("^0+", "")
+        local max = x < 0 and "9223372036854775808" or "9223372036854775807"
+        check(not less(max, digits), "array bitwise operand outside i64 range")
+        local hi, lo = 0, 0
+        for j = 1, #digits do
+            lo = lo * 10 + digits:byte(j) - 48
+            hi, lo = hi * 10 + math.floor(lo / WORD), lo % WORD
+        end
+        if x < 0 then return -hi - (lo == 0 and 0 or 1), (-lo) % WORD end
+        return hi, lo
     end
     for _, i in ipairs(indexes) do
         local value = get(i)
@@ -198,75 +263,27 @@ if cmd == "AROP" then
             if value == ARGV[5] then result = result + 1 end
         elseif x and math.abs(x) < math.huge then
             if fold then
-                x = integer(x)
-                local y, base = result, 4294967296
-                if not result then
-                    result = x
+                local hi, lo = words(value, x)
+                if high then
+                    high, low = fold(high, hi), fold(low, lo)
                 else
-                    result = fold(math.floor(x/base), math.floor(y/base)) * base
-                        + (fold(x % base, y % base) % base)
+                    high, low = hi, lo
                 end
             elseif op == "SUM" then result = (result or 0) + x
             elseif op == "MIN" then result = math.min(result or x, x)
             else result = math.max(result or x, x) end
         end
     end
+    if high then result = high * WORD + low % WORD end
     if not result then return false end
     return string.format("%.17g", result)
 end
 
-local limit, withValues, all, noCase, predicates = MAX_SLOTS, cmd == "ARSCAN", false, false, {}
-local p = 4
-while p <= n do
-    local option = ARGV[p]
-    if option == "LIMIT" then
-        limit = positive(ARGV[p + 1])
-        p = p + 1
-    elseif cmd == "ARGREP" and (option == "EXACT" or option == "MATCH" or option == "GLOB") then
-        local value = ARGV[p + 1]
-        check(value and #value <= 256 and #predicates < 32)
-        if option == "GLOB" then
-            check(not value:find("[", 1, true) and not value:find("\\", 1, true), "unsupported glob syntax")
-        end
-        predicates[#predicates + 1] = {option, value}
-        p = p + 1
-    elseif cmd == "ARGREP" and option == "WITHVALUES" then withValues = true
-    elseif cmd == "ARGREP" and option == "NOCASE" then noCase = true
-    elseif cmd == "ARGREP" and (option == "AND" or option == "OR") then all = option == "AND"
-    else return redis.error_reply("ERR unsupported array search option") end
-    p = p + 1
-end
-check(cmd == "ARSCAN" or (cmd == "ARGREP" and #predicates > 0))
--- Never evaluate user input as a Lua pattern. Limit work even for repeated stars.
-local work = 0
-local function matches(text, predicate)
-    local kind, pattern = predicate[1], predicate[2]
-    work = work + (#text + 1) * (#pattern + 1)
-    check(work <= 262144, "array search work limit")
-    if noCase then text, pattern = text:lower(), pattern:lower() end
-    if kind == "EXACT" then return text == pattern end
-    if kind == "MATCH" then return text:find(pattern, 1, true) ~= nil end
-    local i, j, star, retry = 1, 1
-    while i <= #text do
-        local c = pattern:sub(j, j)
-        if c == "*" then star, retry, j = j, i, j + 1
-        elseif c == "?" or c == text:sub(i, i) then i, j = i + 1, j + 1
-        elseif star then retry = retry + 1; i, j = retry, star + 1
-        else return false end
-    end
-    while pattern:sub(j, j) == "*" do j = j + 1 end
-    return j > #pattern
-end
+check(cmd == "ARSCAN" and (n == 3 or (n == 5 and ARGV[4] == "LIMIT")))
+local limit = n == 5 and positive(ARGV[5]) or MAX_SLOTS
 local out = {}
-for _, i in ipairs(indexes) do
-    local value, hit = get(i), cmd == "ARSCAN" or all
-    for _, predicate in ipairs(predicates) do
-        hit = matches(value, predicate)
-        if hit ~= all then break end
-    end
-    if hit then
-        out[#out + 1] = withValues and {decimal(i), value} or decimal(i)
-        if #out == limit then break end
-    end
+for i = 1, math.min(#indexes, limit) do
+    local k = indexes[i]
+    out[i] = {k, get(k)}
 end
 return out

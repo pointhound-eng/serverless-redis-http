@@ -2,7 +2,7 @@
 
 A self-hosted HTTP gateway for the [Upstash JavaScript Redis client](https://github.com/upstash/redis-js). This Rust fork of [Scott Hiett's Serverless Redis HTTP](https://github.com/hiett/serverless-redis-http) targets a private, cluster-disabled Valkey primary. A single binary handles HTTP authentication, request limits, RESP2 translation, connection pooling and subscription streams. It stores no durable state locally.
 
-**Compatibility status** — The gateway routes the 236 named wire commands and subcommands inventoried for `@upstash/redis@1.41.1`. The inventory includes four commands behind dedicated endpoints. It checks routing coverage. It cannot establish complete semantic parity. Some features require modules or bounded adapters. Read the [compatibility limits](#compatibility-limits) before migrating.
+**Compatibility status** — The gateway routes all 236 named wire commands and subcommands inventoried for `@upstash/redis@1.41.1`. On Valkey Bundle 9.2.2 with all adapters, admin operations and a local MiniLM embedding endpoint, 1,063 upstream tests passed. Upstream disables two tests. The [fork suite](tests/README.md) covers both behaviors separately. This result applies to the tested configuration. Check managed engine versions, permissions and [limits](#compatibility-limits) before switching.
 
 ## Get started
 
@@ -39,12 +39,12 @@ Run `docker compose down` to stop. For native development, use the pinned Rust t
 | Route | Request and response |
 | --- | --- |
 | POST / | A JSON command array returns a result or error object. |
-| POST /pipeline | Up to 1,000 commands in order, including per-command errors. |
+| POST /pipeline | Up to 4,096 commands in order, including per-command errors. |
 | POST /multi-exec | One exclusive connection for MULTI, the queued commands and EXEC. Queue errors abort the transaction. Runtime errors can coexist with successful writes. |
 | POST /subscribe/{channel} and /psubscribe/{pattern} | URL-encoded channel, Accept text/event-stream. A dedicated backend connection is dropped on disconnect. |
 | GET /healthz and /readyz | Unauthenticated process and backend checks. Keep them off public routes. |
 
-Each command endpoint requires one `Authorization: Bearer …` header. Query tokens are ignored. `Upstash-Encoding: base64` encodes nested strings and preserves integers, nulls and OK. All calls use the primary, including reads after writes. There is no replica synchronization token. The gateway never retries an ambiguous write. A timeout, lost connection or oversized reply can happen **after** a mutation. Review client retry settings.
+Each command endpoint requires one `Authorization: Bearer …` header. Query tokens are ignored. `Upstash-Encoding: base64` encodes nested strings and preserves integers, nulls and OK. All calls use the primary, including reads after writes. The SDK receives a fresh opaque sync token after successful requests. Read-your-writes follows from routing to the primary. The token does not fence a failover or restore lost writes. The gateway never retries an ambiguous write. A timeout, lost connection or oversized reply can happen **after** a mutation. Review client retry settings.
 
 ## Configuration
 
@@ -55,23 +55,25 @@ Each command endpoint requires one `Authorization: Bearer …` header. Query tok
 | SRH_GCP_IAM | false. Fetch a runtime identity token on new connections. Requires TLS and a URL without credentials. |
 | SRH_CA_FILE | Optional PEM CA bundle replacing public roots. Hostname or IP verification stays enabled. |
 | PORT | 8080 |
-| SRH_POOL_SIZE | 16 backend connections. Up to twice this many concurrent authenticated requests, then HTTP 429. |
+| SRH_POOL_SIZE | 16 backend connections. Up to twice this many active authenticated requests. Up to 1,024 more wait within their original deadline, then HTTP 429. |
 | SRH_STREAMS | 8 additional subscription connections. |
 | SRH_TIMEOUT_MS | 5000, maximum 65535. Covers request reading, checkout, execution and stream setup. |
 | SRH_ALLOW_ADMIN | false. Enables direct FLUSHDB, FLUSHALL, SCRIPT FLUSH and function writes. Use only for isolated, trusted stores. |
 | SRH_ARRAYS, SRH_VECTOR, SRH_JSON, SRH_SEARCH | Individually false. Local Compose enables all four. Keep every gateway for the same store configured identically. |
+| SRH_EMBEDDING_URL, SRH_EMBEDDING_MODEL | Optional OpenAI-compatible embeddings endpoint and model name for HYBRID fields. The endpoint receives query text and candidate field values. Use a trusted private service over HTTPS. Plain HTTP is allowed on loopback. The local semantic Compose override opts into private HTTP with `SRH_ALLOW_INSECURE_EMBEDDINGS=true`. |
 
 One gateway fronts one database. This fork replaces the original Elixir release and file-based multi-token configuration. Use separate instances per trust boundary. Run behind a rate-limited HTTPS endpoint. Never expose tokens to browsers. Every token is privileged, including access to scripts and bulk reads. The [command list](src/commands.txt) limits direct calls and prevents connection state changes. **Enforce privileges on the backend**, including privileges of commands invoked through Lua or functions. Never rely on HTTP filtering for isolation. Restrict scripting, keys and channels with database ACLs where available. Protect internal network access and use separate stores when the provider lacks ACL support.
 
-Request bodies are limited to 1 MiB, each command to 16,384 arguments and translated operations to 16 per request. The RESP reply budget is 8 MiB including a per-value charge. Larger replies fail. Size instances for JSON expansion, outstanding responses and connection overhead. A blocked or cancelled operation discards the socket. The database can continue executing a submitted script. Use trusted workloads and server-side resource limits.
+Request bodies are limited to 1 MiB, each command to 16,384 arguments (32,776 for VECTOR.ADD and VECTOR.QUERY) and translated operations to 16 per request. The RESP reply budget is 8 MiB including a per-value charge. Larger replies fail. Size instances for JSON expansion, outstanding responses and connection overhead. A blocked or cancelled operation discards the socket. The database can continue executing a submitted script. Use trusted workloads and server-side resource limits.
 
 ## Compatibility limits
 
 - Backend command versions and ACLs apply. Use [the SDK checks](tests/README.md) against the actual engine. The SDK's raw `exec` method is limited to approved commands. User-managed connection state, arbitrary administrative operations, cluster redirects and Upstash's control plane are outside this protocol.
 - Typed SCAN uses EVAL_RO to collect TYPE for each page, with COUNT up to 10,000. Array and vector adapters use Lua. Their physical types are string and hash. Native commands on these keys can overwrite adapter data.
-- JSON requires Valkey JSON. The optional adapter normalizes simple recursive field reads. See [JSON and array limits](tests/README.md), including unsupported array regular expressions.
-- Vector queries perform exact scans for small collections. Up to 4,096 vectors, 4,096 dimensions, 262,144 total components, and top K up to 1,000. All profiles use the same scan. COSINE maps similarity to [0,1], EUCLIDEAN uses reciprocal one plus squared distance, DOT uses a sigmoid. Scores and recall can differ from Upstash. The scan occupies the database thread.
-- Search requires compatible Valkey Search FT commands. The adapter covers HASH and JSON indexes, aliases, common boolean, numeric and text filters, projection, ordering, counting and simple metric aggregations. It rejects unsupported options including stream or string sources, regex, custom scoring, highlighting and complex aggregations. Ranking, tokenization and numeric precision follow Valkey. Reserve `__srh:search:aliases` for alias metadata. Remove aliases before dropping targets. Schema and alias lookups happen before the batch, so use separate calls for dependent index changes. Search prefixes must satisfy the backend's restrictions, including hash-tag restrictions.
+- JSON requires Valkey JSON. The optional adapter normalizes recursive reads, RESP object layout and clear behavior. See the [JSON and array limits](tests/README.md).
+- Vector queries use exact scans for all profiles. Up to 4,096 vectors, 32,768 dimensions, 262,144 total components, 1,024 bytes per ID or index key and top K up to 1,000. COSINE and unit-vector DOT map similarity to [0,1]. EUCLIDEAN uses reciprocal one plus squared distance. Scores and recall can differ from approximate indexes. The scan occupies the database thread.
+- Search covers HASH and JSON indexes via Valkey Search, bounded STRING and STREAM snapshots, aliases, filters, highlighting, scoring, date and facet fields, projection, sorting, nested aggregations and hybrid retrieval. See [search requirements](tests/README.md). Ranking and language handling depend on the backend and model.
+- Admin mode can adapt unflagged Lua functions for FCALL_RO via FUNCTION LIST WITHCODE and a read-only EVAL_RO wrapper. The database enforces read-only execution. Function initialization runs on every adapted call. Captured state does not persist. Coordinate library replacements with clients, since the lookup precedes execution. Batches that mutate libraries, flagged functions, unsupported engines and oversized libraries use native FCALL_RO.
 - SSE uses the SDK's comma-separated single-line format. Avoid commas or line breaks in channel names and patterns. Raw multiline events are suppressed. Each event has a 1 MiB budget. Reconnect on disconnect.
 
 ## Verification

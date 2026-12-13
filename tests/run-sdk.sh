@@ -11,6 +11,9 @@ case "${1:-test}" in
     node "$tmp/sdk-inventory.mjs" check "$(dirname "$0")/../src/commands.txt"
     set -- "$tmp/sdk.test.mjs"
     if [ "${SRH_SEARCH:-false}" = true ]; then set -- "$@" "$tmp/search.test.mjs"; fi
+    if [ "${SRH_ARRAYS:-false}" = true ]; then set -- "$@" "$tmp/arrays.test.mjs"; fi
+    if [ "${SRH_VECTOR:-false}" = true ]; then set -- "$@" "$tmp/vector.test.mjs"; fi
+    if [ "${SRH_ALLOW_ADMIN:-false}" = true ]; then set -- "$@" "$tmp/functions.test.mjs"; fi
     node --test --test-timeout=15000 "$@"
     ;;
   *) echo "usage: $0 [test|inventory|probe [valkey-cli options]]" >&2; exit 2 ;;

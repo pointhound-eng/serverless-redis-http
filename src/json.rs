@@ -18,10 +18,17 @@ fn recursive(path: &str) -> bool {
 }
 
 pub fn translate(args: &[String]) -> Option<Vec<String>> {
-    if args.len() < 3 {
-        return None;
-    }
-    match args[0].to_ascii_uppercase().as_str() {
+    let name = args.first()?.to_ascii_uppercase();
+    match name.as_str() {
+        "JSON.RESP" if (2..=3).contains(&args.len()) => Some(args.to_vec()),
+        "JSON.CLEAR" if (2..=3).contains(&args.len()) => Some(vec![
+            "EVAL".into(),
+            include_str!("json_clear.lua").into(),
+            "1".into(),
+            args[1].clone(),
+            args.get(2).cloned().unwrap_or_else(|| ".".into()),
+        ]),
+        _ if args.len() < 3 => None,
         "JSON.MGET" if recursive(args.last()?) => {
             let mut command = args.to_vec();
             *command.last_mut()? = ".".into();
@@ -30,7 +37,7 @@ pub fn translate(args: &[String]) -> Option<Vec<String>> {
         "JSON.GET" if args.len() <= 18 && args[2..].iter().all(|s| recursive(s)) => {
             Some(vec!["JSON.GET".into(), args[1].clone()])
         }
-        "JSON.OBJLEN" if args.len() == 3 && recursive(&args[2]) => {
+        "JSON.OBJLEN" | "JSON.OBJKEYS" if args.len() == 3 && recursive(&args[2]) => {
             Some(vec!["JSON.GET".into(), args[1].clone()])
         }
         _ => None,
@@ -96,17 +103,25 @@ impl Write for Output<'_> {
 }
 
 impl Budget {
-    fn document(&mut self, paths: &[String], lengths: bool, reply: Reply) -> io::Result<Reply> {
+    fn document(&mut self, paths: &[String], name: &str, reply: Reply) -> io::Result<Reply> {
         let Reply::Data(bytes) = reply else {
             return Ok(reply);
         };
         spend(&mut self.input, bytes.len())?;
         let root: Value = serde_json::from_slice(&bytes)?;
-        if lengths {
+        if matches!(name, "JSON.OBJLEN" | "JSON.OBJKEYS") {
             let mut result = Vec::new();
             visit(&root, &paths[0][3..], &mut self.visits, &mut |v| {
                 spend(&mut self.output, 64)?;
                 result.push(match v {
+                    Value::Object(map) if name == "JSON.OBJKEYS" => {
+                        let mut keys = Vec::new();
+                        for field in map.keys() {
+                            spend(&mut self.output, 64 + field.len())?;
+                            keys.push(Reply::Data(field.as_bytes().to_vec()));
+                        }
+                        Reply::Array(keys)
+                    }
                     Value::Object(map) => Reply::Integer(map.len() as i64),
                     _ => Reply::Null,
                 });
@@ -148,28 +163,55 @@ impl Budget {
     }
 }
 
+// Valkey JSON returns each object member as a pair. The SDK expects an
+// alternating key/value list after the opening marker, including nested objects.
+fn flatten_resp(reply: Reply) -> Reply {
+    let Reply::Array(items) = reply else {
+        return reply;
+    };
+    let object = matches!(items.first(), Some(Reply::Data(marker)) if marker == b"{");
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Reply::Array(pair) if object && pair.len() == 2 => {
+                result.extend(pair.into_iter().map(flatten_resp));
+            }
+            other => result.push(flatten_resp(other)),
+        }
+    }
+    Reply::Array(result)
+}
+
 /// Only called for commands accepted by translate().
 pub fn convert(original: &[String], reply: Reply) -> Reply {
+    let name = original[0].to_ascii_uppercase();
+    if name == "JSON.CLEAR" {
+        return reply;
+    }
+    if name == "JSON.RESP" {
+        if original.get(2).is_some_and(|path| path.starts_with('$'))
+            && let Reply::Array(items) = reply
+        {
+            return Reply::Array(items.into_iter().map(flatten_resp).collect());
+        }
+        return flatten_resp(reply);
+    }
     let mut budget = Budget {
         input: MAX_INPUT,
         visits: MAX_VISITS,
         output: MAX_OUTPUT,
     };
-    let result = if original[0].eq_ignore_ascii_case("JSON.MGET") {
+    let result = if name == "JSON.MGET" {
         let Reply::Array(rows) = reply else {
             return reply;
         };
         let paths = &original[original.len() - 1..];
         rows.into_iter()
-            .map(|row| budget.document(paths, false, row))
+            .map(|row| budget.document(paths, &name, row))
             .collect::<io::Result<Vec<_>>>()
             .map(Reply::Array)
     } else {
-        budget.document(
-            &original[2..],
-            original[0].eq_ignore_ascii_case("JSON.OBJLEN"),
-            reply,
-        )
+        budget.document(&original[2..], &name, reply)
     };
     result.unwrap_or_else(|_| {
         Reply::Error("ERR invalid or over-limit recursive JSON response".into())
@@ -217,6 +259,34 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"$..a":[2,3,null,1], "$..x":[]})
+        );
+    }
+
+    #[test]
+    fn recursive_object_keys_distinguish_empty_objects_from_non_objects() {
+        let doc = br#"{"field":[],"nested":[{"field":{"x":1,"y":2}},{"field":{}}]}"#;
+        let query = args("JSON.OBJKEYS k $..field");
+        assert_eq!(translate(&query), Some(args("JSON.GET k")));
+        let reply = convert(&query, Reply::Data(doc.to_vec()));
+        assert_eq!(reply.envelope(false), json!({"result":[["x","y"],[],null]}));
+    }
+
+    #[test]
+    fn resp_flattens_object_members_and_preserves_arrays() {
+        use Reply::{Array, Data, Integer};
+        let text = |s: &str| Data(s.as_bytes().to_vec());
+        let object = Array(vec![
+            text("{"),
+            Array(vec![text("x"), Array(vec![text("["), Integer(42)])]),
+            Array(vec![
+                text("y"),
+                Array(vec![text("{"), Array(vec![text("k"), Integer(1)])]),
+            ]),
+        ]);
+        let reply = convert(&args("JSON.RESP k $.*"), Array(vec![text("{"), object]));
+        assert_eq!(
+            reply.envelope(false),
+            json!({"result":["{",["{","x",["[",42],"y",["{","k",1]]]})
         );
     }
 

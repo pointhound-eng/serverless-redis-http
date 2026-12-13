@@ -27,66 +27,122 @@ pub fn scan(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
     Ok(args)
 }
 
-pub fn vector(mut args: Vec<String>) -> Result<Vec<String>, &'static str> {
-    let bad = "invalid vector arguments";
-    args[0].make_ascii_uppercase();
-    let start = match args[0].as_str() {
-        "VECTOR.CREATE"
-            if (args.len() == 6 || (args.len() == 7 && args[6] == "EXISTSOK"))
-                && args[2] == "DIM"
-                && args[4] == "METRIC" =>
-        {
-            None
+pub fn vector(args: Vec<String>) -> Result<Vec<String>, &'static str> {
+    const BAD: &str = "invalid vector arguments";
+    const MAX_DIM: usize = 32768;
+    let mut fields = args.into_iter();
+    let cmd = fields.next().ok_or(BAD)?.to_ascii_uppercase();
+    let key = fields.next().filter(|s| s.len() <= 1024).ok_or(BAD)?;
+    let read_only = matches!(
+        cmd.as_str(),
+        "VECTOR.INFO" | "VECTOR.COUNT" | "VECTOR.GET" | "VECTOR.QUERY"
+    );
+    let mut wire = vec![
+        if read_only { "EVAL_RO" } else { "EVAL" }.into(),
+        include_str!("vector.lua").into(),
+        "1".into(),
+        key,
+        cmd.clone(),
+    ];
+    match cmd.as_str() {
+        "VECTOR.GET" | "VECTOR.DEL" | "VECTOR.ADD" => {
+            wire.push(fields.next().filter(|s| s.len() <= 1024).ok_or(BAD)?);
         }
-        "VECTOR.GET" | "VECTOR.DEL" if args.len() == 3 => None,
-        "VECTOR.COUNT" | "VECTOR.INFO" | "VECTOR.DROP" if args.len() == 2 => None,
-        "VECTOR.ADD" if args.len() >= 5 => Some(3),
-        "VECTOR.QUERY" if args.len() >= 6 && args[2] == "TOPK" => {
-            if args[4] == "PROFILE" {
+        "VECTOR.QUERY" => (),
+        "VECTOR.COUNT" | "VECTOR.INFO" | "VECTOR.DROP" if fields.len() == 0 => return Ok(wire),
+        "VECTOR.CREATE" => {
+            let mut dim = None;
+            let mut metric = None;
+            let mut exists_ok = false;
+            while let Some(option) = fields.next() {
+                match option.to_ascii_uppercase().as_str() {
+                    "DIM" if dim.is_none() => {
+                        dim = Some(
+                            fields
+                                .next()
+                                .filter(|d| matches!(d.parse::<usize>(), Ok(1..=MAX_DIM)))
+                                .ok_or(BAD)?,
+                        );
+                    }
+                    "METRIC" if metric.is_none() => {
+                        metric = Some(fields.next().ok_or(BAD)?.to_ascii_uppercase());
+                    }
+                    "EXISTSOK" if !exists_ok => exists_ok = true,
+                    _ => return Err(BAD),
+                }
+            }
+            wire.extend([dim.ok_or(BAD)?, metric.ok_or(BAD)?, exists_ok.to_string()]);
+            return Ok(wire);
+        }
+        _ => return Err(BAD),
+    }
+    if cmd != "VECTOR.ADD" && cmd != "VECTOR.QUERY" {
+        return if fields.len() == 0 {
+            Ok(wire)
+        } else {
+            Err(BAD)
+        };
+    }
+
+    // Accept both the SDK's PROFILE-before-vector order and the documented trailing form.
+    let query = cmd == "VECTOR.QUERY";
+    let mut top_k = None;
+    let mut profile = false;
+    let mut values = None;
+    while let Some(option) = fields.next() {
+        match option.to_ascii_uppercase().as_str() {
+            "TOPK" if query && top_k.is_none() => {
+                top_k = Some(
+                    fields
+                        .next()
+                        .filter(|s| matches!(s.parse::<usize>(), Ok(1..=1000)))
+                        .ok_or(BAD)?,
+                );
+            }
+            "PROFILE" if query && !profile => {
                 if !matches!(
-                    args[5].to_ascii_uppercase().as_str(),
+                    fields.next().ok_or(BAD)?.to_ascii_uppercase().as_str(),
                     "FAST" | "PRECISE" | "BALANCED"
                 ) {
-                    return Err(bad);
+                    return Err(BAD);
                 }
-                Some(6)
-            } else {
-                Some(4)
+                profile = true;
             }
+            "VALUES" if values.is_none() => {
+                let n = fields
+                    .next()
+                    .ok_or(BAD)?
+                    .parse::<usize>()
+                    .map_err(|_| BAD)?;
+                if !(1..=MAX_DIM).contains(&n) || n > fields.len() {
+                    return Err(BAD);
+                }
+                values = Some(fields.by_ref().take(n).collect::<Vec<_>>());
+            }
+            kind @ ("BASE64-FP32" | "FP32") if values.is_none() => {
+                let blob = fields.next().ok_or(BAD)?;
+                let data = if kind == "FP32" {
+                    blob.into_bytes()
+                } else {
+                    STANDARD.decode(blob).map_err(|_| BAD)?
+                };
+                if data.is_empty() || !data.len().is_multiple_of(4) || data.len() > MAX_DIM * 4 {
+                    return Err(BAD);
+                }
+                values = Some(
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| format!("{:.8e}", f32::from_le_bytes(*b)))
+                        .collect(),
+                );
+            }
+            _ => return Err(BAD),
         }
-        _ => return Err(bad),
-    };
-    if args[1].len() > 1024 || args.get(2).is_some_and(|s| s.len() > 1024) {
-        return Err(bad);
     }
-    if let Some(i) = start
-        && args.get(i).is_some_and(|s| s == "BASE64-FP32")
-    {
-        if args.len() != i + 2 {
-            return Err(bad);
-        }
-        let data = STANDARD.decode(&args[i + 1]).map_err(|_| bad)?;
-        if !data.len().is_multiple_of(4) || data.len() > 4096 * 4 {
-            return Err(bad);
-        }
-        args.truncate(i);
-        args.extend(["VALUES".into(), (data.len() / 4).to_string()]);
-        args.extend(
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b).to_string()),
-        );
+    if query {
+        wire.push(top_k.ok_or(BAD)?);
     }
-    let key = args.remove(1);
-    args.splice(
-        ..0,
-        [
-            "EVAL".into(),
-            include_str!("vector.lua").into(),
-            "1".into(),
-            key,
-        ],
-    );
-    Ok(args)
+    wire.extend(values.ok_or(BAD)?);
+    Ok(wire)
 }

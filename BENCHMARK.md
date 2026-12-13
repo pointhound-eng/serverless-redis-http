@@ -4,10 +4,10 @@ Apple M4 Pro, ARM64 Linux containers on OrbStack, one shared Valkey Bundle 9.2.2
 
 | Operation | Gateway | Requests/s | p95 ms | p99 ms |
 | --- | --- | ---: | ---: | ---: |
-| GET | Rust | 42,875 | 0.566 | 0.715 |
-| GET | Upstream | 22,803 | 1.218 | 1.666 |
-| Pipeline | Rust | 36,051 | 0.707 | 0.978 |
-| Pipeline | Upstream | 5,167 | 4.410 | 5.425 |
+| GET | Rust | 43,662 | 0.548 | 0.674 |
+| GET | Upstream | 23,399 | 1.169 | 1.593 |
+| Pipeline | Rust | 36,391 | 0.698 | 0.909 |
+| Pipeline | Upstream | 5,147 | 4.331 | 5.490 |
 
 These are short local hot-key tests. They exclude managed-service latency, TLS, cold starts, memory pressure, long-running connections and failover. Remeasure your workload before setting scaling targets.
 

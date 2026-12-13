@@ -1,0 +1,22 @@
+# Local integration tests only. No embedding service port is published.
+services:
+  gateway:
+    depends_on:
+      embeddings:
+        condition: service_healthy
+    environment:
+      SRH_EMBEDDING_URL: http://embeddings:18718/v1/embeddings
+      SRH_EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+      SRH_ALLOW_INSECURE_EMBEDDINGS: "true"
+      SRH_TIMEOUT_MS: "15000"
+  embeddings:
+    build:
+      context: ./tests
+      dockerfile: Embeddings.Dockerfile
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',18718),1).close()"]
+      interval: 4s
+      timeout: 3s
+      retries: 75

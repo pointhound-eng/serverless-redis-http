@@ -34,7 +34,7 @@ test("invalid requests fail before the first write", async () => {
       assert.equal((await send(path, [first, command])).status, 403);
     }
     assert.equal((await send(path, [first, null])).status, 400);
-    assert.equal((await send(path, Array(1001).fill(first))).status, 400);
+    assert.equal((await send(path, Array(4097).fill(first))).status, 400);
   }
   assert.deepEqual(await (await send("/", ["GET", key])).json(), { result: null });
   assert.equal((await send("/", ["GET", "x".repeat(1 << 20)])).status, 413);

@@ -135,6 +135,7 @@ lrange
 lrem
 lset
 ltrim
+memory|usage
 mget
 mset
 msetnx

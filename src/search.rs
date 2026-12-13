@@ -1,5 +1,9 @@
 //! Stateless translation of SDK SEARCH commands to Valkey Search (RESP2).
 //! Field aliases encode the original type so any replica can use FT.INFO.
+mod local;
+mod metrics;
+mod semantic;
+
 use crate::resp::Reply;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -53,7 +57,7 @@ fn field(alias: &str) -> Result<(&str, String)> {
     let (kind, name) = alias.split_once('_').ok_or(BAD_REPLY)?;
     if !matches!(
         kind,
-        "TEXT" | "EXACT" | "KEYWORD" | "BOOL" | "I64" | "U64" | "F64"
+        "TEXT" | "HYBRID" | "EXACT" | "KEYWORD" | "BOOL" | "DATE" | "FACET" | "I64" | "U64" | "F64"
     ) || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         || name.len() > 192
     {
@@ -104,9 +108,11 @@ fn create(index: &str, mut args: &[String]) -> Result<Vec<String>> {
     }
     if args.first().is_some_and(|s| s == "LANGUAGE") {
         take(&mut args)?;
-        if take(&mut args)? != "english" {
-            return Err("only english SEARCH language is supported");
+        let language = take(&mut args)?;
+        if language.is_empty() || !language.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(INVALID);
         }
+        out.extend(["LANGUAGE".into(), language.into()]);
     }
     if take(&mut args)? != "SCHEMA" || args.is_empty() {
         return Err(INVALID);
@@ -124,7 +130,7 @@ fn create(index: &str, mut args: &[String]) -> Result<Vec<String>> {
         while let Some(next) = args.first() {
             match next.as_str() {
                 "FAST" => options.push("SORTABLE".into()),
-                "NOSTEM" if kind == "TEXT" => options.push("NOSTEM".into()),
+                "NOSTEM" if matches!(kind, "TEXT" | "HYBRID") => options.push("NOSTEM".into()),
                 "NOTOKENIZE" if kind == "TEXT" => kind = "EXACT",
                 "FROM" => {
                     take(&mut args)?;
@@ -146,9 +152,9 @@ fn create(index: &str, mut args: &[String]) -> Result<Vec<String>> {
             alias,
         ]);
         match kind {
-            "TEXT" => out.push("TEXT".into()),
+            "TEXT" | "HYBRID" => out.push("TEXT".into()),
             "F64" | "I64" | "U64" => out.push("NUMERIC".into()),
-            "KEYWORD" | "BOOL" | "EXACT" => {
+            "KEYWORD" | "BOOL" | "EXACT" | "DATE" | "FACET" => {
                 out.extend(["TAG", "SEPARATOR", "\x1f", "CASESENSITIVE"].map(String::from))
             }
             _ => return Err("unsupported SEARCH field type"),
@@ -186,11 +192,16 @@ fn literal(value: &str) -> Result<String> {
 fn predicate(alias: &str, op: &str, v: &Value) -> Result<String> {
     let (kind, _) = field(alias)?;
     let term = match (kind, op, v) {
-        ("TEXT", "$eq" | "$phrase", Value::String(s)) => format!("(\"{}\")", literal(s)?),
-        ("TEXT", "$fuzzy", Value::String(s)) if s.chars().all(char::is_alphanumeric) => {
+        ("TEXT" | "HYBRID", "$eq", Value::String(s)) if s.chars().all(char::is_alphanumeric) => {
+            format!("({})", literal(s)?)
+        }
+        ("TEXT" | "HYBRID", "$eq" | "$phrase", Value::String(s)) => {
+            format!("(\"{}\")", literal(s)?)
+        }
+        ("TEXT" | "HYBRID", "$fuzzy", Value::String(s)) if s.chars().all(char::is_alphanumeric) => {
             format!("(%{}%)", literal(s)?)
         }
-        ("KEYWORD" | "EXACT", "$eq", Value::String(s)) => {
+        ("KEYWORD" | "EXACT" | "FACET" | "DATE", "$eq", Value::String(s)) => {
             format!("{{{}}}", literal(s)?.replace(' ', "\\ "))
         }
         ("BOOL", "$eq", Value::Bool(b)) => format!("{{{b}}}"),
@@ -397,7 +408,25 @@ pub fn translate(args: Vec<String>, info: Option<&Reply>) -> Result<Vec<String>>
         "SEARCH.QUERY" | "SEARCH.COUNT" | "SEARCH.AGGREGATE" => {
             let info = info.ok_or("missing SEARCH index schema")?;
             if matches!(info, Reply::Error(_)) {
-                return Err("SEARCH index unavailable");
+                return Ok(vec!["FT.INFO".into(), index.clone()]);
+            }
+            if local::needed(&name, rest)? {
+                let filter = serde_json::from_str(&rest[0]).map_err(|_| INVALID)?;
+                let fields = schema(info)?;
+                semantic::validate(&name, &filter, |name| {
+                    fields
+                        .get(name)
+                        .is_some_and(|alias| alias.starts_with("HYBRID_"))
+                })?;
+                return Ok(vec![
+                    "FT.SEARCH".into(),
+                    index.clone(),
+                    "*".into(),
+                    "WITHSCORES".into(),
+                    "LIMIT".into(),
+                    "0".into(),
+                    "513".into(),
+                ]);
             }
             query(&name, index, rest, schema(info)?)
         }
@@ -452,7 +481,8 @@ fn convert_inner(args: &[String], reply: Reply) -> Result<Reply> {
         if message.contains("not found in database") {
             match command.as_str() {
                 "SEARCH.WAITINDEXING" | "SEARCH.DROP" => return Ok(Reply::Integer(0)),
-                "SEARCH.DESCRIBE" => return Ok(Reply::Null),
+                "SEARCH.DESCRIBE" | "SEARCH.QUERY" => return Ok(Reply::Null),
+                "SEARCH.COUNT" => return Ok(Reply::Integer(-1)),
                 _ => (),
             }
         }
@@ -527,6 +557,15 @@ fn convert_inner(args: &[String], reply: Reply) -> Result<Reply> {
                         };
                         pairs.push(Reply::Array(vec![name, fields.next().ok_or(BAD_REPLY)?]));
                     }
+                    // SORTBY can append the indexed sort key next to the JSON root.
+                    if !projected
+                        && opts.iter().any(|s| s == "ORDERBY")
+                        && pairs
+                            .iter()
+                            .any(|p| matches!(p,Reply::Array(v) if text(&v[0])==Ok("$")))
+                    {
+                        pairs.retain(|p| matches!(p,Reply::Array(v) if text(&v[0])==Ok("$")));
+                    }
                     row.push(Reply::Array(pairs));
                 }
                 rows.push(Reply::Array(row));
@@ -537,7 +576,22 @@ fn convert_inner(args: &[String], reply: Reply) -> Result<Reply> {
     }
 }
 
-pub fn convert(args: &[String], reply: Reply) -> Reply {
+pub async fn local(args: &[String], reply: Reply, create: &[String]) -> Reply {
+    if matches!(reply, Reply::Error(_)) {
+        return reply;
+    }
+    local::run(args, reply, create)
+        .await
+        .unwrap_or_else(|err| Reply::Error(err.into()))
+}
+
+pub async fn convert(args: &[String], reply: Reply) -> Reply {
+    if let [name, _, rest @ ..] = args
+        && local::needed(&name.to_ascii_uppercase(), rest) == Ok(true)
+        && !matches!(reply, Reply::Error(_))
+    {
+        return local(args, reply, &[]).await;
+    }
     convert_inner(args, reply).unwrap_or_else(|err| Reply::Error(err.into()))
 }
 

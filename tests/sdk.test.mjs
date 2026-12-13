@@ -136,6 +136,11 @@ test("script cache miss, EVALSHA, SCRIPT EXISTS and read-only eval", async () =>
   assert.equal(await encoded.evalshaRo(sha, [k], []), 5);
 });
 
+test("EVALSHA_RO accepts scripts without keys", async () => {
+  const noKeys = await encoded.scriptLoad("return {ARGV[1], 'ok'}");
+  assert.deepEqual(await encoded.evalshaRo(noKeys, [], ["value"]), ["value", "ok"]);
+});
+
 for (const prefix of ["", "p"]) {
   test(`${prefix}subscribe over SSE receives acknowledgements and JSON on encoded paths`, async (t) => {
     const channel = namespace + "/events #1";
@@ -151,7 +156,7 @@ for (const prefix of ["", "p"]) {
     assert.equal(await next(prefix + "subscribe"), 1);
     const incoming = next(prefix + "message");
     const message = { text: "text, comma, 🌍" };
-    await redis.publish(channel, message);
+    assert.equal(await redis.publish(channel, message), 1);
     assert.deepEqual(await incoming, prefix ? { pattern, channel, message } : { channel, message });
   });
 }
@@ -310,7 +315,7 @@ test("emulation bounds reject invalid writes without losing previous data", {
   await redis.arinsert(k, "kept");
   await assert.rejects(redis.armset(k, [[0, "changed"], [-1, "bad"]]), /invalid array/);
   await assert.rejects(redis.argetrange(k, 0, 512), /array range limit/);
-  await assert.rejects(redis.argrep(k, "-", "+", { predicates: [{ re: ".*" }] }), /unsupported/);
+  assert.deepEqual(await redis.argrep(k, "-", "+", { predicates: [{ re: ".*" }] }), ["0"]);
   assert.equal(await redis.arget(k, 0), "kept");
 });
 
@@ -343,14 +348,14 @@ for (const metric of ["COSINE", "EUCLIDEAN", "DOT"]) {
     assert.equal(await index.add("one", new Float32Array([1, 0, 0])), 1);
     assert.equal(await index.add("two", [1, 0, 0]), 1);
     const bytes = Buffer.alloc(12);
-    bytes.writeFloatLE(2, 0);
+    bytes.writeFloatLE(metric === "DOT" ? 0 : 2, 0);
     bytes.writeFloatLE(1, 4);
     assert.equal(await index.add("two", { base64: bytes.toString("base64") }), 0);
-    assert.deepEqual(await index.get("two"), [2, 1, 0]);
+    assert.deepEqual(await index.get("two"), metric === "DOT" ? [0, 1, 0] : [2, 1, 0]);
     assert.equal(await index.count(), 2);
     await assert.rejects(index.add("bad", [1, 2]));
     await assert.rejects(index.query({ vector: [1, 0, 0], topK: 0 }));
-    const expected = metric === "DOT" ? ["two", "one"] : ["one", "two"];
+    const expected = ["one", "two"];
     for (const profile of ["FAST", "BALANCED", "PRECISE"]) {
       const hits = await index.query({ vector: new Float32Array([1, 0, 0]), topK: 2, profile });
       assert.deepEqual(hits.map((hit) => hit.id), expected);

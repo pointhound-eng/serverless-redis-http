@@ -28,6 +28,9 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 26
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.12
       - name: Check container policy and exercise the SDK on isolated Valkey
         run: |
           SRH_TOKEN=$(openssl rand -hex 32)
@@ -36,6 +39,11 @@ jobs:
           curl --retry 20 --retry-all-errors --retry-delay 1 --max-time 4 -fsS http://127.0.0.1:8080/readyz
           SRH_TEST_TIMEOUT=true node --test tests/http.test.mjs
           export SRH_ALLOW_ADMIN=true SRH_ARRAYS=true SRH_VECTOR=true SRH_SEARCH=true SRH_JSON=true
-          docker compose up -d
+          export SRH_EMBEDDING_URL=http://embeddings:18718/v1/embeddings
+          docker compose -f compose.yaml -f compose.semantic.yaml up --build -d
           curl --retry 20 --retry-all-errors --retry-delay 1 --max-time 4 -fsS http://127.0.0.1:8080/readyz
           SRH_REQUIRE_EXTENSIONS=true tests/run-sdk.sh
+          SRH_DISPOSABLE=yes tests/upstream.sh
+      - name: Diagnose startup failures
+        if: failure()
+        run: docker compose -f compose.yaml -f compose.semantic.yaml logs --tail 50
