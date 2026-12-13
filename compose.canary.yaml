@@ -1,0 +1,32 @@
+# Only the gateway shares a network with untrusted SDK code.
+services:
+  gateway:
+    networks: [default, canary]
+    ports: !reset []
+  canary:
+    build:
+      context: ./tests
+      dockerfile: Canary.Dockerfile
+      additional_contexts:
+        routes: ./src
+      no_cache: true
+    networks: [canary]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=128m"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 1g
+    environment:
+      SRH_TOKEN: ${SRH_TOKEN:?set the disposable token}
+      SRH_URL: http://gateway:8080
+      SRH_ALLOW_ADMIN: "true"
+      SRH_ARRAYS: "true"
+      SRH_SEARCH: "true"
+      SRH_VECTOR: "true"
+      SRH_JSON: "true"
+      SRH_REQUIRE_EXTENSIONS: "true"
+      SRH_EMBEDDING_URL: http://embeddings:18718/v1/embeddings
+networks:
+  canary:
+    internal: true

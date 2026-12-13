@@ -40,6 +40,14 @@ docker compose -f compose.yaml -f compose.semantic.yaml down
 
 The upstream runner verifies the source archive digest at the npm release's Git commit and runs the entire unmodified package test directory. It always targets loopback. Upstream skips PUBLISH's return value and zero-key EVALSHA_RO. The fork checks the subscriber count and runs a zero-key script. The separate HTTP policy suite runs with administrative commands disabled.
 
+## Check the latest upstream release
+
+Run `tests/canary.sh` from the repository root with OpenSSL and Docker Compose 2.24.4 or newer. The [SDK canary](../.github/workflows/compat.yml) runs this command daily at 06:17 UTC on the default branch, on manual dispatch and on PRs that change the canary inputs. Enable Actions and scheduled workflows on forks after reviewing the workflow. The regular gateway workflow continues to run the pinned release on every PR.
+
+Each run resolves npm’s `@upstash/redis@latest` once, checks its version and SHA-512 integrity against the installed package, and fetches the upstream source at that release’s exact Git commit. The log records the release, Git SHA, npm integrity and source archive SHA-256. The package install disables lifecycle scripts. The test container runs as a non-root user on a Docker internal network with only a disposable gateway, a read-only root filesystem and no host mounts. The gateway publishes no host ports. The disposable stack and project images are removed on exit.
+
+The canary compares method and accessor names with 1.41.1 across the client, pipelines, transactions, script and bitfield builders, JSON, functions, search and vector namespaces. It checks the wire inventory against the gateway routes and exercises the published client end to end. It also runs the matching upstream Bun suite. Added or removed methods, failed tests, fewer than 1,063 upstream passes or more than two upstream skips fail the job. Method discovery cannot detect every option or type change. Review the upstream changelog and failing cases before updating the baseline, route mappings and coverage thresholds together. Keep the pinned archive digest in `upstream.sh` independent of the live check.
+
 ## Search requirements
 
 For HASH or JSON sources, use Valkey Search with FT.CREATE, FT.INFO, FT.SEARCH, FT.AGGREGATE and FT.DROPINDEX. JSON also requires Valkey JSON. Choose supported language and prefix options for the installed module. Reserve `__srh:search:aliases` and `__srh:search:sources` for catalog hashes. Delete aliases before dropping targets. Issue dependent schema, alias and query changes in separate calls because metadata is resolved before batch execution.
