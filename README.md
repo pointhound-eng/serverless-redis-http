@@ -4,6 +4,8 @@ A self-hosted HTTP gateway for the [Upstash JavaScript Redis client](https://git
 
 **Compatibility status** — The gateway routes all 236 named wire commands and subcommands inventoried for `@upstash/redis@1.41.1`. On Valkey Bundle 9.2.2 with all adapters, admin operations and a local MiniLM embedding endpoint, 1,063 upstream tests passed. Upstream disables two tests. The [fork suite](tests/README.md) covers both behaviors separately. This result applies to the tested configuration. Check managed engine versions, permissions and [limits](#compatibility-limits) before switching.
 
+Use **Valkey 9** for new deployments. CI tests standalone Valkey 9.0 and 9.1 on both AMD64 and ARM64. The smaller Valkey 8 job covers existing installations. See [production verification](deploy/CI.md) and [hybrid TLS](deploy/TLS.md).
+
 ## Get started
 
 From the clone root, install Docker with Compose, curl and OpenSSL. Start the local Valkey Bundle and gateway.
@@ -55,7 +57,13 @@ Each command endpoint requires one `Authorization: Bearer …` header. Query tok
 | SRH_GCP_IAM | false. Fetch a runtime identity token on new connections. Requires TLS and a URL without credentials. |
 | SRH_CA_FILE | Optional PEM CA bundle replacing public roots. Hostname or IP verification stays enabled. |
 | PORT | 8080 |
-| SRH_POOL_SIZE | 16 backend connections. Up to twice this many active authenticated requests. Up to 1,024 more wait within their original deadline, then HTTP 429. |
+| SRH_TLS_HYBRID | On TLS connections, prefer X25519MLKEM768 by default. Explicit `prefer` requires TLS. Use `require` for hybrid-only TLS 1.3 after [checking endpoint support](deploy/TLS.md). |
+| SRH_MAX_CONNECTIONS | 2048 accepted HTTP sockets including idle readers and subscriptions. Further connections wait in the OS backlog. |
+| SRH_HEADER_TIMEOUT_MS | 10000 to receive request headers. HTTP/1.1 uses a 32 KiB buffer and at most 64 headers. |
+| SRH_POOL_SIZE | 16 backend connections. Up to twice this many active authenticated requests including outstanding JSON responses. |
+| SRH_QUEUE_SIZE | 1024 more requests may wait within their original deadline, then HTTP 429. |
+| SRH_CONNECT_TIMEOUT_MS | 3000 for backend setup including DNS, TCP, TLS and authentication, bounded by the remaining request deadline. |
+| SRH_METRICS | false. Enable 30-second aggregate JSON logs on stderr. Both cloud templates enable this. |
 | SRH_STREAMS | 8 additional subscription connections. |
 | SRH_TIMEOUT_MS | 5000, maximum 65535. Covers request reading, checkout, execution and stream setup. |
 | SRH_ALLOW_ADMIN | false. Enables direct FLUSHDB, FLUSHALL, SCRIPT FLUSH and function writes. Use only for isolated, trusted stores. |
@@ -64,7 +72,7 @@ Each command endpoint requires one `Authorization: Bearer …` header. Query tok
 
 One gateway fronts one database. This fork replaces the original Elixir release and file-based multi-token configuration. Use separate instances per trust boundary. Run behind a rate-limited HTTPS endpoint. Never expose tokens to browsers. Every token is privileged, including access to scripts and bulk reads. The [command list](src/commands.txt) limits direct calls and prevents connection state changes. **Enforce privileges on the backend**, including privileges of commands invoked through Lua or functions. Never rely on HTTP filtering for isolation. Restrict scripting, keys and channels with database ACLs where available. Protect internal network access and use separate stores when the provider lacks ACL support.
 
-Request bodies are limited to 1 MiB, each command to 16,384 arguments (32,776 for VECTOR.ADD and VECTOR.QUERY) and translated operations to 16 per request. The RESP reply budget is 8 MiB including a per-value charge. Larger replies fail. Size instances for JSON expansion, outstanding responses and connection overhead. A blocked or cancelled operation discards the socket. The database can continue executing a submitted script. Use trusted workloads and server-side resource limits.
+Request bodies are limited to 1 MiB and 65,536 total arguments, each command to 16,384 arguments (32,776 for VECTOR.ADD and VECTOR.QUERY) and translated operations to 16 per request. The RESP reply budget is 8 MiB including a per-value charge. Encoded JSON responses have a separate 16 MiB limit. Larger replies fail. Size instances for JSON expansion, outstanding responses and connection overhead. A blocked or cancelled operation discards the socket. The database can continue executing a submitted script. Use trusted workloads and server-side resource limits.
 
 ## Compatibility limits
 
@@ -77,5 +85,7 @@ Request bodies are limited to 1 MiB, each command to 16,384 arguments (32,776 fo
 - SSE uses the SDK's comma-separated single-line format. Avoid commas or line breaks in channel names and patterns. Raw multiline events are suppressed. Each event has a 1 MiB budget. Reconnect on disconnect.
 
 ## Verification
+
+[CI and release guide](deploy/CI.md) covers the deterministic suite, the daily SDK drift canary, container scans, stress tests, disposable cloud checks and signed multi-platform releases.
 
 Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`. See [the workflow](.github/workflows/test.yml) for the Docker integration suite. With a release build, local Valkey and OpenSSL installed, run `tests/tls.sh` to check trusted TLS, password failure and name verification. [Local benchmark results and reproduction steps](BENCHMARK.md) are specific to the measured machine.

@@ -1,5 +1,9 @@
 # Deploy one gateway per database
 
+Start with **Valkey 9.0** for an existing 9.0 estate. For a new deployment prefer 9.1 where the region, tier and commands support it. Check [Memorystore versions](https://docs.cloud.google.com/memorystore/docs/valkey/supported-versions) and [ElastiCache versions](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/engine-versions.html) before provisioning. Pin the selected version and run the [cloud canary](CI.md) before upgrades. Valkey Bundle modules and managed engines can differ even on the same major version.
+
+Both templates require backend TLS and prefer [hybrid key exchange](TLS.md). Set the mode to `require` only after validating the service. Use a 1 MiB body limit, short header and downstream write deadlines, and explicit rate limits at ingress. Deny public requests to both probe paths. Allow the load balancer's private health checks. Set the drain period above eight seconds. Subscriptions close on shutdown and other in-flight requests have up to eight seconds to finish. Reconnect clients with backoff.
+
 Build a Linux amd64 image from the fork root with Docker Buildx. Sign in to a private ECR or Artifact Registry repository first.
 
 ```sh

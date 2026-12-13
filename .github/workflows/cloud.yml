@@ -1,0 +1,33 @@
+name: Managed Valkey canary
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Disposable gateway environment
+        type: choice
+        options: [aws-canary, gcp-canary]
+        required: true
+permissions:
+  contents: read
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/master' && github.repository == 'pointhound-eng/serverless-redis-http'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: ${{ inputs.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+      - run: npm install --prefix "$RUNNER_TEMP" --ignore-scripts --no-audit --no-fund --no-save @upstash/redis@1.41.1
+      - name: Test a disposable prefix on the managed gateway
+        env:
+          SRH_URL: ${{ vars.SRH_URL }}
+          SRH_TOKEN: ${{ secrets.SRH_TOKEN }}
+        run: |
+          [[ "$SRH_URL" == https://* && -n "$SRH_TOKEN" ]] || exit 1
+          cp tests/runtime.mjs "$RUNNER_TEMP/"
+          node "$RUNNER_TEMP/runtime.mjs"

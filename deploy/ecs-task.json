@@ -12,6 +12,12 @@
     "essential": true,
     "user": "65532:65532",
     "readonlyRootFilesystem": true,
+    "stopTimeout": 15,
+    "ulimits": [{ "name": "nofile", "softLimit": 4096, "hardLimit": 4096 }],
+    "environment": [
+      { "name": "SRH_TLS_HYBRID", "value": "prefer" },
+      { "name": "SRH_METRICS", "value": "true" }
+    ],
     "linuxParameters": { "capabilities": { "drop": ["ALL"] } },
     "portMappings": [{ "containerPort": 8080, "protocol": "tcp" }],
     "secrets": [

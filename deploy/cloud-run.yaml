@@ -26,6 +26,10 @@ spec:
               cpu: "1"
               memory: 2Gi
           env:
+            - name: SRH_TLS_HYBRID
+              value: "prefer"
+            - name: SRH_METRICS
+              value: "true"
             - name: SRH_GCP_IAM
               value: "true"
             - name: SRH_CONNECTION_STRING
