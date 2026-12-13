@@ -25,11 +25,14 @@ The probe reports what the backend advertises. Server ACLs, option support, gate
 Use a **new disposable database** with no other clients. The upstream tests delete keys, drop indexes and change function libraries. The commands below use Node 26, Bun 1.3.12, npm, shasum, Docker Compose and curl from the fork root. The semantic override downloads MiniLM and starts a private embedding fixture. The first start can take several minutes.
 
 ```sh
+# Leave port 8080 free for the upstream HTTP mocks.
+export PORT=18108
+export SRH_URL="http://127.0.0.1:$PORT"
 export SRH_TOKEN="$(openssl rand -hex 32)"
 export SRH_ALLOW_ADMIN=true SRH_ARRAYS=true SRH_VECTOR=true SRH_SEARCH=true SRH_JSON=true
 export SRH_EMBEDDING_URL=http://embeddings:18718/v1/embeddings
 docker compose -f compose.yaml -f compose.semantic.yaml up --build -d
-curl --retry 20 --retry-all-errors --retry-delay 1 --max-time 4 -fsS http://127.0.0.1:8080/readyz
+curl --retry 20 --retry-all-errors --retry-delay 1 --max-time 4 -fsS "$SRH_URL/readyz"
 SRH_REQUIRE_EXTENSIONS=true tests/run-sdk.sh
 SRH_DISPOSABLE=yes tests/upstream.sh
 docker compose -f compose.yaml -f compose.semantic.yaml down
