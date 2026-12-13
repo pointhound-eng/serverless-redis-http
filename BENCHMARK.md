@@ -32,3 +32,25 @@ python3 tests/bench.py
 docker stop srh-gateway srh-upstream srh-val
 docker network rm srh-test-net
 ```
+
+## Load and recovery gate
+
+Run from the repository root with Docker Compose v2 and Python 3.10 or newer. The harness builds its own release image, starts a disposable Valkey instance, generates a token and asks Docker for a free loopback port. It ignores any existing gateway URL. It stops and removes its own Compose project on exit.
+
+```sh
+python3 -B tests/resilience.py --output /tmp/load.json
+# Sustained run, 60 seconds per workload and concurrency level
+python3 -B tests/resilience.py --seconds 60 --output /tmp/load-sustained.json
+```
+
+The harness warms each persistent connection, then sends GETs and ten-GET pipelines at 1, 8 and 32 concurrent clients for three seconds per combination by default. Every response must have HTTP 200 and the expected JSON. The report counts HTTP requests, rounds elapsed request times up to whole milliseconds for p95 and p99, and records the largest sampled gateway memory usage from Docker stats.
+
+Each combination must sustain at least 100 HTTP requests/s with p99 at most 500 ms and sampled memory at most 128 MiB. Docker caps gateway memory at 256 MiB. These deliberately broad smoke budgets catch severe regressions on shared runners. The Python client, container bridge and host load all affect timing. Sampling can miss short memory spikes. Use the separate oha benchmark above for capacity comparisons.
+
+A four-connection pool, one stream slot, 32 queue slots and a four-second request deadline exercise the following failure paths with a small fixture.
+
+- Exhaust the stream slot and confirm ordinary commands still work. Saturate the queue with blocking reads, check HTTP 429 and 504, verify liveness and reuse the pool.
+- Pause Valkey past the deadline and check the next command receives its own reply. Stop the backend and verify readiness fails while liveness stays healthy. Restart Valkey and verify writes and reads recover without restarting the gateway.
+- Send SIGTERM with an active subscription and an in-flight blocking read. Verify the stream closes, the command returns its result and the gateway exits cleanly.
+
+The stop/start test exercises a single backend. Test provider-specific DNS changes, replica promotion, certificate rotation and reconnect behavior on a managed-service canary before routing traffic.
