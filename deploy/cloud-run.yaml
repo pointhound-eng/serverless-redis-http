@@ -1,0 +1,65 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: ${SERVICE}
+  annotations:
+    run.googleapis.com/ingress: internal-and-cloud-load-balancing
+    run.googleapis.com/default-url-disabled: "true"
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/maxScale: "4"
+        run.googleapis.com/network-interfaces: '[{"network":"${NETWORK}","subnetwork":"${SUBNET}"}]'
+        run.googleapis.com/vpc-access-egress: private-ranges-only
+        run.googleapis.com/execution-environment: gen2
+    spec:
+      serviceAccountName: ${RUNTIME_IDENTITY}
+      containerConcurrency: 16
+      timeoutSeconds: 3600
+      containers:
+        - image: ${IMAGE}
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          env:
+            - name: SRH_TLS_HYBRID
+              value: "prefer"
+            - name: SRH_METRICS
+              value: "true"
+            - name: SRH_GCP_IAM
+              value: "true"
+            - name: SRH_CONNECTION_STRING
+              value: "rediss://${PRIMARY}:6379"
+            - name: SRH_CA_FILE
+              value: /var/run/srh/ca.pem
+            - name: SRH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ${TOKEN_SECRET}
+                  key: "${TOKEN_VERSION}"
+          volumeMounts:
+            - name: ca
+              mountPath: /var/run/srh
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            timeoutSeconds: 3
+            periodSeconds: 5
+            failureThreshold: 20
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 15
+      volumes:
+        - name: ca
+          secret:
+            secretName: ${CA_SECRET}
+            items:
+              - key: "${CA_VERSION}"
+                path: ca.pem

@@ -1,147 +1,91 @@
-# Serverless Redis HTTP (SRH)
+# Valkey HTTP
 
-A Redis proxy and connection pooler that uses HTTP rather than the Redis binary protocol.\
-The aim of this project is to be entirely compatible with Upstash, and work with any Upstash supported Redis version.
+A self-hosted HTTP gateway for the [Upstash JavaScript Redis client](https://github.com/upstash/redis-js). This Rust fork of [Scott Hiett's Serverless Redis HTTP](https://github.com/hiett/serverless-redis-http) targets a private, cluster-disabled Valkey primary. A single binary handles HTTP authentication, request limits, RESP2 translation, connection pooling and subscription streams. It stores no durable state locally.
 
-Use cases for SRH:
-- For usage in your CI pipelines, creating Upstash databases is tedious, or you have lots of parallel runs.
-    - See [Using in GitHub Actions](#in-github-actions) on how to quickly get SRH setup for this context.
-- For usage inside of Kubernetes, or any network whereby the Redis server is not exposed to the internet.
-    - See [Using in Docker Compose](#via-docker-compose) for the various setup options directly using the Docker Container.
-- For local development environments, where you have a local Redis server running, or require offline access.
-    - See [Using the Docker Command](#via-docker-command), or [Using Docker Compose](#via-docker-compose).
+**Compatibility status** — The gateway routes all 236 named wire commands and subcommands inventoried for `@upstash/redis@1.41.1`. On Valkey Bundle 9.2.2 with all adapters, admin operations and a local MiniLM embedding endpoint, 1,063 upstream tests passed. Upstream disables two tests. The [fork suite](tests/README.md) covers both behaviors separately. This result applies to the tested configuration. Check managed engine versions, permissions and [limits](#compatibility-limits) before switching.
 
-## Differences between Upstash and Redis to note
-SRH tests are ran nightly against the `@upstash/redis` JavaScript package. However, there are some minor differences between Upstash's implementation of Redis and the official Redis code.
+Use **Valkey 9** for new deployments. CI tests standalone Valkey 9.0 and 9.1 on both AMD64 and ARM64. The smaller Valkey 8 job covers existing installations. See [production verification](deploy/CI.md) and [hybrid TLS](deploy/TLS.md).
 
-- The `UNLINK` command will not throw an error when 0 keys are given to it. In Redis, and as such SRH, an error will be thrown.
-- In the `ZRANGE` command, in Upstash you are not required to provide `BYSCORE` or `BYLEX` in order to use the `LIMIT` argument. With Redis/SRH, this will throw an error if not provided.
-- The Upstash implementation of `RedisJSON` contains a number of subtle differences in what is returned in responses. For this reason, **it is not advisable to use SRH with Redis Stack if you are testing your Upstash implementation that uses JSON commands**. If you don't use any JSON commands, then all is good :)
-- **SRH does not implement commands via paths, or accepting the token via a query param**. Only the body method is implemented, which the `@upstash/redis` SDK uses.
+## Get started
 
-### Similarities to note:
+From the clone root, install Docker with Compose, curl and OpenSSL. Start the local Valkey Bundle and gateway.
 
-Pipelines and Transaction endpoints are also implemented, also using the body data only. You can read more about the RestAPI here: [Upstash Docs on the Rest API](https://docs.upstash.com/redis/features/restapi)
+```sh
+export SRH_TOKEN="$(openssl rand -hex 32)"
+docker compose up --build -d
+curl -fsS --retry 20 --retry-all-errors --retry-delay 1 --max-time 4 http://127.0.0.1:8080/readyz
+curl -fsS -H "Authorization: Bearer $SRH_TOKEN" -H "Content-Type: application/json" \
+  -d '[["SET","demo","hello","EX",60],["GET","demo"]]' http://127.0.0.1:8080/pipeline
+```
 
-Response encoding is also fully implemented. This is enabled by default by the `@upstash/redis` SDK. You can read more about that here: [Upstash Docs on Hashed Responses](https://docs.upstash.com/redis/sdks/javascriptsdk/troubleshooting#hashed-response)
+Expected response is `[{"result":"OK"},{"result":"hello"}]`. In a server application with the SDK installed, pass that same token through its environment.
 
-## How to use with the `@upstash/redis` SDK
-Simply set the REST URL and token to where the SRH instance is running. For example:
 ```ts
-import {Redis} from '@upstash/redis';
+import { Redis } from "@upstash/redis";
 
-export const redis = new Redis({
-    url: "http://localhost:8079",
-    token: "example_token",
+const db = new Redis({
+  url: "http://127.0.0.1:8080",
+  token: process.env.SRH_TOKEN!,
+  retry: false,
 });
+await db.set("demo", { greeting: "hello" }, { ex: 60 });
+console.log(await db.get("demo"));
 ```
 
-# Setting up SRH
-## Via Docker command
-If you have a locally running Redis server, you can simply start an SRH container that connects to it.
-In this example, SRH will be running on port `8080`.
+Run `docker compose down` to stop. For native development, use the pinned Rust toolchain, set `SRH_CONNECTION_STRING` and `SRH_TOKEN`, then run `cargo run --locked --release`. Bind native deployments only inside a protected network. The process listens on all interfaces. Compose publishes only on loopback.
 
-```bash
-docker run \
-    -it -d -p 8080:80 --name srh \
-    -e SRH_MODE=env \
-    -e SRH_TOKEN=your_token_here \
-    -e SRH_CONNECTION_STRING="redis://your_server_here:6379" \
-    hiett/serverless-redis-http:latest
-```
+[Deploy to Cloud Run with Memorystore or ECS Fargate with ElastiCache](deploy/README.md). The deployment templates reference an existing private database. They require an HTTPS load balancer and secret management.
 
-## Via Docker Compose
-If you wish to run in Kubernetes, this should contain all the basics would need to set that up. However, be sure to read the Configuration Options, because you can create a setup whereby multiple Redis servers are proxied.
-```yml
-version: '3'
-services:
-  redis:
-    image: redis
-    ports:
-      - '6379:6379'
-  serverless-redis-http:
-    ports:
-      - '8079:80'
-    image: hiett/serverless-redis-http:latest
-    environment:
-      SRH_MODE: env
-      SRH_TOKEN: example_token
-      SRH_CONNECTION_STRING: 'redis://redis:6379' # Using `redis` hostname since they're in the same Docker network.
-```
+## Wire behavior
 
-## In GitHub Actions
+| Route | Request and response |
+| --- | --- |
+| POST / | A JSON command array returns a result or error object. |
+| POST /pipeline | Up to 4,096 commands in order, including per-command errors. |
+| POST /multi-exec | One exclusive connection for MULTI, the queued commands and EXEC. Queue errors abort the transaction. Runtime errors can coexist with successful writes. |
+| POST /subscribe/{channel} and /psubscribe/{pattern} | URL-encoded channel, Accept text/event-stream. A dedicated backend connection is dropped on disconnect. |
+| GET /healthz and /readyz | Unauthenticated process and backend checks. Keep them off public routes. |
 
-SRH works nicely in GitHub Actions because you can run it as a container in a job's services. Simply start a Redis server, and then
-SRH alongside it. You don't need to worry about a race condition of the Redis instance not being ready, because SRH doesn't create a Redis connection until the first command comes in.
+Each command endpoint requires one `Authorization: Bearer …` header. Query tokens are ignored. `Upstash-Encoding: base64` encodes nested strings and preserves integers, nulls and OK. All calls use the primary, including reads after writes. The SDK receives a fresh opaque sync token after successful requests. Read-your-writes follows from routing to the primary. The token does not fence a failover or restore lost writes. The gateway never retries an ambiguous write. A timeout, lost connection or oversized reply can happen **after** a mutation. Review client retry settings.
 
-```yml
-name: Test @upstash/redis compatability
-on:
-  push:
-  workflow_dispatch:
+## Configuration
 
-env:
-  SRH_TOKEN: example_token
+| Environment variable | Default and meaning |
+| --- | --- |
+| SRH_TOKEN | Required. Use 32 random bytes encoded as hex. Minimum 32 printable ASCII bytes without spaces. |
+| SRH_CONNECTION_STRING | Required. `rediss://[user:password@]primary:6379` with URL-encoded credentials. Use `redis://` only for isolated development. Database zero only. |
+| SRH_GCP_IAM | false. Fetch a runtime identity token on new connections. Requires TLS and a URL without credentials. |
+| SRH_CA_FILE | Optional PEM CA bundle replacing public roots. Hostname or IP verification stays enabled. |
+| PORT | 8080 |
+| SRH_TLS_HYBRID | On TLS connections, prefer X25519MLKEM768 by default. Explicit `prefer` requires TLS. Use `require` for hybrid-only TLS 1.3 after [checking endpoint support](deploy/TLS.md). |
+| SRH_MAX_CONNECTIONS | 2048 accepted HTTP sockets including idle readers and subscriptions. Further connections wait in the OS backlog. |
+| SRH_HEADER_TIMEOUT_MS | 10000 to receive request headers. HTTP/1.1 uses a 32 KiB buffer and at most 64 headers. |
+| SRH_POOL_SIZE | 16 backend connections. Up to twice this many active authenticated requests including outstanding JSON responses. |
+| SRH_QUEUE_SIZE | 1024 more requests may wait within their original deadline, then HTTP 429. |
+| SRH_CONNECT_TIMEOUT_MS | 3000 for backend setup including DNS, TCP, TLS and authentication, bounded by the remaining request deadline. |
+| SRH_METRICS | false. Enable 30-second aggregate JSON logs on stderr. Both cloud templates enable this. |
+| SRH_STREAMS | 8 additional subscription connections. |
+| SRH_TIMEOUT_MS | 5000, maximum 65535. Covers request reading, checkout, execution and stream setup. |
+| SRH_ALLOW_ADMIN | false. Enables direct FLUSHDB, FLUSHALL, SCRIPT FLUSH and function writes. Use only for isolated, trusted stores. |
+| SRH_ARRAYS, SRH_VECTOR, SRH_JSON, SRH_SEARCH | Individually false. Local Compose enables all four. Keep every gateway for the same store configured identically. |
+| SRH_EMBEDDING_URL, SRH_EMBEDDING_MODEL | Optional OpenAI-compatible embeddings endpoint and model name for HYBRID fields. The endpoint receives query text and candidate field values. Use a trusted private service over HTTPS. Plain HTTP is allowed on loopback. The local semantic Compose override opts into private HTTP with `SRH_ALLOW_INSECURE_EMBEDDINGS=true`. |
 
-jobs:
-  container-job:
-    runs-on: ubuntu-latest
-    container: denoland/deno
-    services:
-      redis:
-        image: redis/redis-stack-server:6.2.6-v6 # 6.2 is the Upstash compatible Redis version
-      srh:
-        image: hiett/serverless-redis-http:latest
-        env:
-          SRH_MODE: env # We are using env mode because we are only connecting to one server.
-          SRH_TOKEN: ${{ env.SRH_TOKEN }}
-          SRH_CONNECTION_STRING: redis://redis:6379
+One gateway fronts one database. This fork replaces the original Elixir release and file-based multi-token configuration. Use separate instances per trust boundary. Run behind a rate-limited HTTPS endpoint. Never expose tokens to browsers. Every token is privileged, including access to scripts and bulk reads. The [command list](src/commands.txt) limits direct calls and prevents connection state changes. **Enforce privileges on the backend**, including privileges of commands invoked through Lua or functions. Never rely on HTTP filtering for isolation. Restrict scripting, keys and channels with database ACLs where available. Protect internal network access and use separate stores when the provider lacks ACL support.
 
-    steps:
-      # You can place your normal testing steps here. In this example, we are running SRH against the upstash/upstash-redis test suite.
-      - name: Checkout code
-        uses: actions/checkout@v3
-        with:
-          repository: upstash/upstash-redis
+Request bodies are limited to 1 MiB and 65,536 total arguments, each command to 16,384 arguments (32,776 for VECTOR.ADD and VECTOR.QUERY) and translated operations to 16 per request. The RESP reply budget is 8 MiB including a per-value charge. Encoded JSON responses have a separate 16 MiB limit. Larger replies fail. Size instances for JSON expansion, outstanding responses and connection overhead. A blocked or cancelled operation discards the socket. The database can continue executing a submitted script. Use trusted workloads and server-side resource limits.
 
-      - name: Run @upstash/redis Test Suite
-        run: deno test -A ./pkg
-        env:
-          UPSTASH_REDIS_REST_URL: http://srh:80
-          UPSTASH_REDIS_REST_TOKEN: ${{ env.SRH_TOKEN }}
-```
+## Compatibility limits
 
-# Configuration Options
+- Backend command versions and ACLs apply. Use [the SDK checks](tests/README.md) against the actual engine. The SDK's raw `exec` method is limited to approved commands. User-managed connection state, arbitrary administrative operations, cluster redirects and Upstash's control plane are outside this protocol.
+- Typed SCAN uses EVAL_RO to collect TYPE for each page, with COUNT up to 10,000. Array and vector adapters use Lua. Their physical types are string and hash. Native commands on these keys can overwrite adapter data.
+- JSON requires Valkey JSON. The optional adapter normalizes recursive reads, RESP object layout and clear behavior. See the [JSON and array limits](tests/README.md).
+- Vector queries use exact scans for all profiles. Up to 4,096 vectors, 32,768 dimensions, 262,144 total components, 1,024 bytes per ID or index key and top K up to 1,000. COSINE and unit-vector DOT map similarity to [0,1]. EUCLIDEAN uses reciprocal one plus squared distance. Scores and recall can differ from approximate indexes. The scan occupies the database thread.
+- Search covers HASH and JSON indexes via Valkey Search, bounded STRING and STREAM snapshots, aliases, filters, highlighting, scoring, date and facet fields, projection, sorting, nested aggregations and hybrid retrieval. See [search requirements](tests/README.md). Ranking and language handling depend on the backend and model.
+- Admin mode can adapt unflagged Lua functions for FCALL_RO via FUNCTION LIST WITHCODE and a read-only EVAL_RO wrapper. The database enforces read-only execution. Function initialization runs on every adapted call. Captured state does not persist. Coordinate library replacements with clients, since the lookup precedes execution. Batches that mutate libraries, flagged functions, unsupported engines and oversized libraries use native FCALL_RO.
+- SSE uses the SDK's comma-separated single-line format. Avoid commas or line breaks in channel names and patterns. Raw multiline events are suppressed. Each event has a 1 MiB budget. Reconnect on disconnect.
 
-SRH works with multiple Redis servers, and can pool however many connections you wish it to. It will shut down un-used pools after 15 minutes of inactivity. Upon the next command, it will re-build the pool.
+## Verification
 
-## Connecting to multiple Redis servers at the same time
+[CI and release guide](deploy/CI.md) covers the deterministic suite, the daily SDK drift canary, container scans, stress tests, disposable cloud checks and signed multi-platform releases.
 
-The examples above use environment variables in order to tell SRH which Redis server to connect to. However, you can also use a configuration JSON file, which lets you create as many connections as you wish. The token provided in each request will decide which pool is used.
-
-Create a JSON file, in this example called `tokens.json`:
-```json
-{
-    "example_token": {
-        "srh_id": "some_unique_identifier",
-        "connection_string": "redis://localhost:6379",
-        "max_connections": 3
-    }
-}
-```
-You can provide as many entries to the base object as you wish, and configure the number of max connections per pool. The `srh_id` is used internally to keep track of instances. It can be anything you want.
-
-Once you have created this, mount it to the docker container to the `/app/srh-config/tokens.json` file. Here is an example docker command:
-
-`docker run -it -d -p 8079:80 --name srh --mount type=bind,source=$(pwd)/tokens.json,target=/app/srh-config/tokens.json hiett/serverless-redis-http:latest`
-
-## Environment Variables
-
-| Name | Default Value | Notes |
-| ---- | ------------- | ----- |
-| SRH_MODE | `file` | Can be `env` or `file`. If `file`, see [Connecting to multiple Redis servers](#connecting-to-multiple-redis-servers-at-the-same-time). If set to `env`, you are required to provide the following environment variables: |
-| SRH_TOKEN | `<required if SRH_MODE = env>` | Set the token that the Rest API will require |
-| SRH_CONNECTION_STRING | `<required if SRH_MODE = env>` | Sets the connection string to the Redis server. |
-| SRH_MAX_CONNECTIONS | `3` | Only used if `SRH_MODE=env`. |
-| SRH_PORT | `80` | Configure the port SRH runs on. |
-| SRH_IPV6 | `false` | Set to `true` to enabled IPv6 support. |
+Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`. See [the workflow](.github/workflows/test.yml) for the Docker integration suite. With a release build, local Valkey and OpenSSL installed, run `tests/tls.sh` to check trusted TLS, password failure and name verification. [Local benchmark results and reproduction steps](BENCHMARK.md) are specific to the measured machine.

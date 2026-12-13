@@ -1,0 +1,9 @@
+# Small budgets make saturation reproducible without thousands of clients.
+services:
+  gateway:
+    mem_limit: 256m
+    environment:
+      SRH_POOL_SIZE: "4"
+      SRH_STREAMS: "1"
+      SRH_QUEUE_SIZE: "32"
+      SRH_TIMEOUT_MS: "4000"

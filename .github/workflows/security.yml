@@ -1,0 +1,69 @@
+name: Security
+on:
+  pull_request:
+  push:
+    branches: [master]
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: tests/ci-tools.sh policy
+      - run: '"$RUNNER_TEMP/actionlint"'
+      - run: '"$RUNNER_TEMP/zizmor" --offline --min-severity high .github/workflows'
+      - run: shellcheck tests/*.sh
+      - run: '"$RUNNER_TEMP/cargo-deny" --locked check advisories bans licenses sources'
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify scanner and scan source and container
+        run: |
+          tests/ci-tools.sh image
+          "$RUNNER_TEMP/trivy" fs --scanners vuln,secret --severity HIGH,CRITICAL --exit-code 1 .
+          docker build -t srh:scan .
+          "$RUNNER_TEMP/trivy" image --format cyclonedx --output gateway.cdx.json srh:scan
+          "$RUNNER_TEMP/trivy" image --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 srh:scan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && hashFiles('gateway.cdx.json') != ''
+        with:
+          name: gateway-sbom
+          path: gateway.cdx.json
+          retention-days: 30
+  static-analysis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          languages: rust
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          upload: never
+          output: sarif
+      - name: Fail on security findings without granting code scanning write permissions
+        run: |
+          jq -es 'length > 0 and ([.[].runs[].results[]] | length == 0)' sarif/*.sarif
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always() && hashFiles('sarif/*.sarif') != ''
+        with:
+          name: codeql-rust
+          path: sarif/*.sarif
+          retention-days: 14
