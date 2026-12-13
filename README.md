@@ -11,7 +11,7 @@ From the clone root, install Docker with Compose, curl and OpenSSL. Start the lo
 ```sh
 export SRH_TOKEN="$(openssl rand -hex 32)"
 docker compose up --build -d
-curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/readyz
+curl -fsS --retry 20 --retry-all-errors --retry-delay 1 --max-time 4 http://127.0.0.1:8080/readyz
 curl -fsS -H "Authorization: Bearer $SRH_TOKEN" -H "Content-Type: application/json" \
   -d '[["SET","demo","hello","EX",60],["GET","demo"]]' http://127.0.0.1:8080/pipeline
 ```
