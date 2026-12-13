@@ -4,11 +4,14 @@ mod extensions;
 mod functions;
 mod index;
 mod json;
+mod metrics;
+mod request;
 mod resp;
 mod search;
+mod server;
 use axum::{
     Json, Router,
-    body::{Bytes, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{Path, Request, State},
     http::{HeaderMap, StatusCode as Code},
     middleware::{self, Next},
@@ -19,8 +22,9 @@ use axum::{
     routing::{get, post},
 };
 use backend::Backend;
+use request::parse;
 use resp::Reply;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{convert::Infallible, env, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
@@ -35,9 +39,11 @@ struct App {
     search: bool,
     json: bool,
     streams: Arc<Semaphore>,
-    requests: Semaphore,
+    requests: Arc<Semaphore>,
     queue: Semaphore,
     deadline: Duration,
+    stopping: tokio::sync::watch::Receiver<bool>,
+    probes: Semaphore,
 }
 
 fn flag(key: &str) -> bool {
@@ -52,6 +58,18 @@ fn error(code: Code, message: &str) -> Response {
     (code, Json(json!({"error":message}))).into_response()
 }
 
+// A slow reader must keep consuming its admission slot while Hyper owns the
+// response bytes. Subscription bodies have a separate lifetime and semaphore.
+struct PendingReply {
+    bytes: Bytes,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for PendingReply {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     let mut auth = request.headers().get_all("authorization").iter();
     let Some(value) = auth
@@ -63,13 +81,45 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     if auth.next().is_some() || !bool::from(app.token.ct_eq(&Sha256::digest(value))) {
         return error(Code::UNAUTHORIZED, "unauthorized");
     }
+    if request.headers().get_all("upstash-encoding").iter().count() > 1
+        || request
+            .headers()
+            .get("upstash-encoding")
+            .is_some_and(|v| v.as_bytes().contains(&b','))
+    {
+        return error(Code::BAD_REQUEST, "ambiguous encoding");
+    }
+    if request
+        .headers()
+        .get_all("content-encoding")
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return error(Code::UNSUPPORTED_MEDIA_TYPE, "unsupported content encoding");
+    }
     let Ok(waiting) = app.queue.try_acquire() else {
         return error(Code::TOO_MANY_REQUESTS, "busy");
     };
     match timeout(app.deadline, async {
-        let _permit = app.requests.acquire().await.unwrap();
+        let permit = app.requests.clone().acquire_owned().await.unwrap();
         drop(waiting);
-        next.run(request).await
+        let reply = next.run(request).await;
+        if reply
+            .headers()
+            .get("content-type")
+            .is_none_or(|v| v != "application/json")
+        {
+            return reply;
+        }
+        let (parts, body) = reply.into_parts();
+        let Ok(bytes) = to_bytes(body, 16 << 20).await else {
+            return error(Code::BAD_GATEWAY, "encoded reply too large");
+        };
+        let data = Bytes::from_owner(PendingReply {
+            bytes,
+            _permit: permit,
+        });
+        Response::from_parts(parts, Body::from(data))
     })
     .await
     {
@@ -130,46 +180,6 @@ fn allowed(command: &[String], admin: bool) -> bool {
         return false;
     }
     include_str!("commands.txt").lines().any(|v| v == key)
-}
-
-fn parse(body: Bytes, batch: bool, admin: bool) -> Result<Vec<Vec<String>>, Code> {
-    let rows: Vec<Vec<Value>> = if batch {
-        serde_json::from_slice(&body)
-    } else {
-        serde_json::from_slice(&body).map(|v| vec![v])
-    }
-    .map_err(|_| Code::BAD_REQUEST)?;
-    if rows.is_empty() || rows.len() > 4096 {
-        return Err(Code::BAD_REQUEST);
-    }
-    rows.into_iter()
-        .map(|row| {
-            let limit = match row.first().and_then(Value::as_str) {
-                Some(s)
-                    if s.eq_ignore_ascii_case("VECTOR.ADD")
-                        || s.eq_ignore_ascii_case("VECTOR.QUERY") =>
-                {
-                    32776
-                }
-                _ => 16384,
-            };
-            if row.is_empty() || row.len() > limit {
-                return Err(Code::BAD_REQUEST);
-            }
-            let args = row
-                .into_iter()
-                .map(|v| match v {
-                    Value::String(s) => Ok(s),
-                    Value::Bool(_) | Value::Number(_) => Ok(v.to_string()),
-                    _ => Err(Code::BAD_REQUEST),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if !allowed(&args, admin) {
-                return Err(Code::FORBIDDEN);
-            }
-            Ok(args)
-        })
-        .collect()
 }
 
 fn has_stat(fields: &[Reply], name: &[u8], expected: i64) -> bool {
@@ -365,6 +375,7 @@ async fn subscribe(
     let Ok(first @ Reply::Array(_)) = resp::read(&mut socket, &mut 65536, 0).await else {
         return error(Code::BAD_GATEWAY, "subscription rejected");
     };
+    let mut stopping = app.stopping.clone();
     let events = async_stream::stream! {
         let _permit=permit;
         let mut next=Ok(first);
@@ -379,7 +390,11 @@ async fn subscribe(
             }
             let line=fields.join(",");
             if !line.contains(['\r','\n']) {yield Ok::<_,Infallible>(Event::default().data(line));}
-            next=resp::read(&mut socket,&mut 1048576,0).await;
+            let mut budget = 1 << 20;
+            next = tokio::select! {
+                _ = stopping.wait_for(|stop| *stop) => return,
+                response = resp::read(&mut socket, &mut budget, 0) => response,
+            };
         }
     };
     Sse::new(events)
@@ -388,6 +403,9 @@ async fn subscribe(
 }
 
 async fn ready(State(app): State<Arc<App>>) -> Code {
+    let Ok(_probe) = app.probes.try_acquire() else {
+        return Code::SERVICE_UNAVAILABLE;
+    };
     match timeout(
         Duration::from_secs(2),
         app.backend.execute(&[vec!["PING".into()]], false),
@@ -418,7 +436,10 @@ async fn main() {
         "use a random token of at least 32 printable ASCII bytes"
     );
     let size = setting("SRH_POOL_SIZE", 16);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
     let state = Arc::new(App {
+        stopping,
+        probes: Semaphore::new(2),
         token: Sha256::digest(secret).into(),
         admin: flag("SRH_ALLOW_ADMIN"),
         arrays: flag("SRH_ARRAYS"),
@@ -426,40 +447,50 @@ async fn main() {
         search: flag("SRH_SEARCH"),
         json: flag("SRH_JSON"),
         backend: Backend::new(size),
-        requests: Semaphore::new(size * 2),
-        queue: Semaphore::new(1024),
+        requests: Arc::new(Semaphore::new(size * 2)),
+        queue: Semaphore::new(setting("SRH_QUEUE_SIZE", 1024)),
         streams: Arc::new(Semaphore::new(setting("SRH_STREAMS", 8))),
         deadline: Duration::from_millis(setting("SRH_TIMEOUT_MS", 5000) as u64),
     });
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/", post(handle))
         .route("/pipeline", post(handle))
         .route("/multi-exec", post(handle))
         .route("/{mode}/{channel}", post(subscribe))
-        .route_layer(middleware::from_fn_with_state(state.clone(), guard))
+        .route_layer(middleware::from_fn_with_state(state.clone(), guard));
+    if flag("SRH_METRICS") {
+        tokio::spawn(metrics::report());
+        router = router.layer(middleware::from_fn(metrics::observe));
+    }
+    let router = router
         .route("/healthz", get(|| async { Code::OK }))
         .route("/readyz", get(ready))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             Code::REQUEST_TIMEOUT,
             Duration::from_secs(70),
         ))
+        .layer(middleware::map_response(|mut reply: Response| async move {
+            reply.headers_mut().insert(
+                "cache-control",
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            reply.headers_mut().insert(
+                "x-content-type-options",
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            reply
+        }))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", setting("PORT", 8080) as u16))
         .await
         .unwrap();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
-            tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
-        })
-        .await
-        .unwrap();
+    server::run(listener, router, stop).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     #[test]
     fn preflight_entire_batch() {
         for name in [
