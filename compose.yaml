@@ -1,0 +1,26 @@
+services:
+  valkey:
+    image: valkey/valkey-bundle@sha256:ee2912642b84e557c1b759b0d21cfcf82f583421a5efff8eb283434d8dfc692c
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+  gateway:
+    build: .
+    depends_on:
+      valkey:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      SRH_TOKEN: ${SRH_TOKEN:?export a random bearer token}
+      SRH_CONNECTION_STRING: redis://valkey:6379
+      SRH_ARRAYS: "true"
+      SRH_VECTOR: "true"
+      SRH_JSON: "true"
+      SRH_SEARCH: "true"
+      SRH_ALLOW_ADMIN: "${SRH_ALLOW_ADMIN:-false}"

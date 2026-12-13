@@ -1,86 +1,41 @@
-name: Test @upstash/redis compatability
+name: Gateway
 on:
-  workflow_dispatch:
-  push:
-    paths:
-      - 'lib/**'
-      - 'Dockerfile'
-      - 'mix.exs'
-      - 'mix.lock'
-  schedule:
-    - cron: '0 12 * * *'
   pull_request:
-
-env:
-  SRH_TOKEN: example_token
-
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  build:
+  rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Checkout SRH code
-        uses: actions/checkout@v3
-
-      - name: Build Dockerfile
-        run: docker build -t hiett/serverless-redis-http:latest .
-
-      - name: Export to TAR
-        run: docker save hiett/serverless-redis-http:latest -o /tmp/serverless-redis-http.tar
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v6
         with:
-          name: serverless-redis-http
-          path: /tmp/serverless-redis-http.tar
-
-  container-job:
+          persist-credentials: false
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+  sdk:
     runs-on: ubuntu-latest
-    needs: build
-    services:
-      redis:
-        image: redis/redis-stack-server:7.2.0-v7
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
+      - uses: actions/checkout@v6
         with:
-          repository: upstash/upstash-redis
-
-      - uses: oven-sh/setup-bun@v1
+          persist-credentials: false
+      - uses: actions/setup-node@v6
         with:
-          bun-version: latest
-
-      - name: Download SRH artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: serverless-redis-http
-          path: /tmp
-
-      - name: Load SRH image
+          node-version: 26
+      - name: Check container policy and exercise the SDK on isolated Valkey
         run: |
-          docker load --input /tmp/serverless-redis-http.tar
-          docker image ls -a | grep serverless-redis-http
-
-      # Placed inside the same docker network as the service container with job.container.network, at which point
-      # it can directly address Redis. We still need to expose SRH's port to the host machine, however, so that
-      # we can run tests against it.
-      - name: Run SRH container
-        run: |
-          docker run -it -d -p 8080:80 --network ${{ job.container.network }} -e SRH_MODE=env -e SRH_TOKEN=${{ env.SRH_TOKEN }} -e SRH_CONNECTION_STRING="redis://redis:6379" hiett/serverless-redis-http:latest
-
-      # The following tests fail because of bugs with Upstash's implementation of Redis, NOT because of our library
-      # So we remove them from the test suite
-      - name: Remove JSON tests
-        run: |
-          rm ./pkg/commands/json_get.test.ts
-          rm ./pkg/commands/json_mget.test.ts
-          rm ./pkg/commands/json_objlen.test.ts
-
-      - name: Install bun dependencies
-        run: bun install
-
-      - name: Run @upstash/redis Test Suite
-        run: bun run test
-        env:
-          UPSTASH_REDIS_REST_URL: http://localhost:8080
-          UPSTASH_REDIS_REST_TOKEN: ${{ env.SRH_TOKEN }}
+          SRH_TOKEN=$(openssl rand -hex 32)
+          export SRH_TOKEN
+          docker compose up --build -d
+          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8080/readyz
+          SRH_TEST_TIMEOUT=true node --test tests/http.test.mjs
+          export SRH_ALLOW_ADMIN=true SRH_ARRAYS=true SRH_VECTOR=true SRH_SEARCH=true SRH_JSON=true
+          docker compose up -d
+          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8080/readyz
+          SRH_REQUIRE_EXTENSIONS=true tests/run-sdk.sh

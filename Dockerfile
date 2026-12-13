@@ -1,26 +1,14 @@
-FROM elixir:1.13.4-alpine AS builder
+# syntax=docker/dockerfile:1
+FROM rust:1.98.1-bookworm AS builder
+WORKDIR /build
+COPY Cargo.* ./
+COPY src/ src/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked && cp target/release/srh /srh
 
-WORKDIR /app
-
-COPY mix.exs .
-COPY mix.lock .
-COPY .formatter.exs .
-
-RUN mix local.hex --force
-RUN mix local.rebar --force
-RUN mix deps.get
-
-COPY lib/ ./lib/
-COPY config/ ./config/
-
-ENV MIX_ENV=prod
-RUN mix release
-
-FROM elixir:1.13.4-alpine
-
-WORKDIR /app
-
-COPY --from=builder /app/_build/prod/rel/prod/ ./_build/prod/rel/prod/
-
-ENV MIX_ENV=prod
-CMD ["_build/prod/rel/prod/bin/prod", "start"]
+FROM gcr.io/distroless/cc-debian12:nonroot
+COPY --from=builder /srh /srh
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/srh"]
